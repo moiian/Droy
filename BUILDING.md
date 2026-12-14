@@ -85,6 +85,23 @@ or have not been installed. Before testing generated mobile resources, refresh
 them with `node tools/prepare_dsh.mjs --refresh-mobile` when dependencies and DSH
 staging already exist; dependency changes require full preparation.
 
+For the Android Dev GitHub Actions workflow on `dev/context-stability`, ordinary
+pushes run the full host preflight only. Include `[apk]` in the head commit
+message when an APK is required; `[context-probe]` always requests preflight
+only. Decide before pushing to avoid repeating the preflight in another run.
+Manual dispatch (when the workflow is available on the default branch) also
+requests a full build. The build job requires successful preflight in the same
+workflow run and checks out the same immutable commit. It uses
+`--skip-host-tests` only in that case: the script still prepares all runtime
+assets, runs Gradle unit tests, and builds both APKs. The default local
+`./tools/build.sh` and the existing `--skip-tests` behavior are unchanged.
+
+CI caches npm downloads, Gradle dependencies and wrapper distributions, and
+only the explicitly listed locked runtime input downloads. Each resource
+preparation still verifies the pinned hashes and regenerates native outputs.
+No signing keys, installed npm trees, generated DSH, APKs or device data are
+cached. A cache miss uses the normal download and build path.
+
 Finishing a chat or making an ordinary commit does not trigger full regression
 or validation on both emulator and phone. Run integration validation when the
 user explicitly requests it, and release validation for an explicitly requested

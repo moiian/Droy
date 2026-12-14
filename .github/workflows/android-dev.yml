@@ -21,9 +21,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: runtime/dsh/package-lock.json
       - name: Install locked DSH dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
       - uses: actions/setup-python@v5
@@ -47,13 +50,15 @@ jobs:
           node --test runtime/privacy/tests/*.test.mjs
   build:
     needs: context-preflight
-    if: github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability' && !contains(github.event.head_commit.message, '[context-probe]')
+    # Only explicit APK requests build, and only after all host checks on this SHA.
+    if: success() && needs.context-preflight.result == 'success' && github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[apk]')) && !contains(github.event.head_commit.message, '[context-probe]')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -61,6 +66,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: runtime/dsh/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -80,6 +87,40 @@ jobs:
           echo "DROY_PATCHELF=$(command -v patchelf)" >> "$GITHUB_ENV"
           echo "DROY_CMAKE=$ANDROID_HOME/cmake/3.22.1/bin/cmake" >> "$GITHUB_ENV"
           df -h
+      # Cache immutable, independently verified download inputs, not extracted
+      # source trees, compiled native libraries, generated DSH, APKs or signing keys.
+      - name: Cache locked runtime downloads
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/../artifacts/runtime-node/.cache
+            ${{ github.workspace }}/../artifacts/runtime-voice/kws.tar.bz2
+            runtime/generated/audio/sherpa-onnx-1.13.8.aar
+            runtime/generated/assets/audio-models/sensevoice-int8/model.int8.onnx
+            runtime/generated/assets/audio-models/sensevoice-int8/tokens.txt
+            runtime/generated/assets/audio-models/sensevoice-int8/silero_vad.onnx
+            runtime/generated/qwen-tts/runtime.tar.gz
+            runtime/generated/qwen-tts/ggml.tar.gz
+            runtime/generated/embedding/sentencepiece.tar.gz
+            runtime/generated/embedding/onnxruntime_c_api.h
+            runtime/generated/embedding/onnxruntime_error_code.h
+            runtime/generated/embedding/onnxruntime_ep_c_api.h
+            runtime/generated/assets/embedding/e5-small/model.onnx
+            runtime/generated/assets/embedding/e5-small/sentencepiece.bpe.model
+          key: droy-downloads-v1-ubuntu24-${{ runner.os }}-${{ runner.arch }}-ndk28.2.13676358-cmake3.22.1-patchelf0.19.2-${{ hashFiles('runtime/node-runtime.lock.json', 'tools/prepare_android_node.py', 'tools/prepare_audio.py', 'app/src/main/assets/audio-models.json', 'tools/prepare_voice_models.py', 'tools/prepare_qwen_tts.py', 'tools/qwen_tts.lock.json', 'tools/prepare_embedding.py', 'tools/embedding.lock.json') }}
+      - name: Cache Gradle dependencies and verified wrapper
+        id: gradle-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: droy-gradle-v1-ubuntu24-${{ runner.os }}-${{ runner.arch }}-jdk17-${{ hashFiles('**/*.gradle', '**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/wrapper/gradle-wrapper.jar') }}
+      - name: Record cache hits
+        run: |
+          echo "Runtime download cache: ${{ steps.runtime-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Gradle dependency cache: ${{ steps.gradle-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Configure isolated development signing
         env:
           DEV_KEYSTORE: ${{ secrets.DROY_DEV_KEYSTORE_BASE64 }}
@@ -95,13 +136,8 @@ jobs:
           fi
       - name: Install locked DSH dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
-      - name: Context regression tests independent of Android native downloads
-        run: |
-          node --test runtime/mobile/tests/profile-parity.test.mjs runtime/mobile/tests/planner-snapshots.test.mjs runtime/mobile/tests/companion-runtime.test.mjs runtime/mobile/tests/planner-wire.test.mjs
-      - name: Audit compaction test expectations
-        run: git grep -nE 'compaction\.config\.(headroomTokens|maxTokens)|headroomTokens[[:space:]]*:' -- runtime/mobile/tests tools/tests || true
-      - name: Official host tests and development build
-        run: bash tools/build.sh --skip-deps
+      - name: Development build and Gradle unit tests (host tests passed on this SHA)
+        run: bash tools/build.sh --skip-deps --skip-host-tests
       - name: Verify development APK and collect checksums
         run: |
           set -euo pipefail
@@ -111,7 +147,7 @@ jobs:
           mkdir -p dist
           cp "$apk" dist/Droy-Dev-arm64.apk
           "$sdk/apksigner" verify --verbose --print-certs dist/Droy-Dev-arm64.apk | tee dist/signature.txt
-          (cd dist && sha256sum Droy-Dev-arm64.apk > SHA256SUMS.txt)
+          (cd dist && sha256sum Droy-Dev-arm64.apk | tee SHA256SUMS.txt)
           git rev-parse HEAD > dist/COMMIT.txt
           cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
           cat dist/signature.txt >> "$GITHUB_STEP_SUMMARY"
