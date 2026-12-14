@@ -121,8 +121,8 @@ test('standard uses a small-window budget and preserves explicit upstream polici
   assert.deepEqual(compactions(mobile),compactions(native),'only the unconfigured standard budget changes');
   assert.deepEqual(standardDefault.config,{headroomTokens:4096,maxTokens:1024});
   for(const window of [16384,32768]){
-    const threshold=window-2048-standardDefault.config.headroomTokens;
-    assert.equal(threshold,window===16384?10240:26624);
+    const threshold=Math.min(Math.floor(window*0.8),window-2048-standardDefault.config.headroomTokens);
+    assert.equal(threshold,window===16384?10240:26214);
     assert.ok(threshold>0 && standardDefault.config.maxTokens===1024);
   }
   const custom=structuredClone(upstream);

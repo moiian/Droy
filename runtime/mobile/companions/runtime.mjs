@@ -1,3 +1,4 @@
+import { retirePlannerSnapshots } from './planner-snapshots.mjs';
 import { companionReplyText } from './reply-text.mjs';
 import { inputBatchDelay } from './input-timing.mjs';
 import { buildProactiveContext,proactiveDecisionPrompt,parseProactiveDecision,proactiveNextCheckAt } from './proactive-policy.mjs';
@@ -471,6 +472,20 @@ export class CompanionRuntime {
         ...(descriptions[tool.name]?{description:dialoguePrompts[locale][descriptions[tool.name]]}:{}),
         ...(['companion_reply','companion_emoji'].includes(tool.name)?{parameters:replyParameters(tool.parameters,locale)}:{})}));
       return assembly;
+    },{prepend:true});
+    // preStep has already assembled the latest context; DSH will project it
+    // again after this hook. Retire only the previous scoped snapshots before
+    // measuring pressure and admitting the current one.
+    agent.ctx.on('agent/pre-step',async (payload,next) => {
+      if(payload.agent===agent)retirePlannerSnapshots(agent.session,payload);
+      return next();
+    },{prepend:true});
+    // A retry refreshes context without running preStep again.
+    agent.ctx.on('agent/request-error',async (payload,next) => {
+      const action=await next();
+      if(payload.agent===agent&&action?.kind==='retry'&&!payload.signal?.aborted)
+        retirePlannerSnapshots(agent.session,payload);
+      return action;
     },{prepend:true});
     agent.ctx.on('agent/request',async (_payload,next) => {
       const resolved = await next(),route = this.routes.get(agent);
