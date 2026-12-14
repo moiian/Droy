@@ -67,7 +67,7 @@ async function fixture(t,{window=16384,auto=false,tool=false}={}){
     await agent.whenIdle();
     assert.equal(agent.session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed');
   }
-  return {agent,adapter,send};
+  return {agent,adapter,send,meter:ctx.tokenMeter};
 }
 const snapshots=messages=>messages.filter(m=>m.source?.kind==='runtime-context'&&m.source.sections?.some(s=>s.name==='droy:shared-conversation'));
 test('real AgentLoop re-admits one current snapshot, preserving the real tool pair',async t=>{
@@ -82,10 +82,15 @@ test('real AgentLoop re-admits one current snapshot, preserving the real tool pa
   assert.equal(snapshots(last.messages)[0].source.sections.find(s=>s.name==='droy:shared-conversation').text,JSON.stringify({messages:4}));
 });
 for(const window of [16384,32768])test('real DSH compaction call uses 1024 output cap at '+window,async t=>{
-  const {adapter,send}=await fixture(t,{window,auto:true});
-  const large='Fictional evidence blue bicycle, synthetic context. '.repeat(window===16384?1000:2600);
-  await send(large,1);
-  await send('Continue after checkpoint.',2);
+  const {agent,adapter,send,meter}=await fixture(t,{window,auto:true});
+  const chunk='Fictional evidence blue bicycle, synthetic context. '.repeat(160);
+  // Several individually retainable messages ensure there is a balanced old
+  // span to compact instead of a single enormous message occupying the tail.
+  for(let n=1;n<=30&&adapter.summaries.length===0;n++){
+    await send('Turn '+n+' '+chunk,n);
+    console.log('fixture pressure',window,n,meter.measure(agent.session).totalTokens);
+  }
+  await send('Continue after checkpoint.',31);
   assert.ok(adapter.summaries.length>0,'native pressure compaction must execute');
   for(const call of adapter.summaries)assert.equal(call.maxTokens,1024);
   const last=adapter.calls.at(-1);
