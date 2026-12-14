@@ -797,3 +797,13 @@ test('recall bounds canonical proof in selector input and final records without 
     assert.equal(f.calls.length,semanticRecall?1:0,'Bounded proof uses the existing selector call');
   });
 });
+
+test('pressure summary before count threshold preserves raw history and recent long messages',async t=>{
+  const f=await fixture(t,{options:{compactAfter:48,retainMessages:20,batchMessages:80}});
+  for(let i=0;i<8;i++)await f.append('long-'+i,'合成历史内容'.repeat(200),{role:i%2?'assistant':'user'});
+  const result=await f.learning.contextMessages('kaka',{maxContextTokens:4000});
+  assert.ok(result.state.summary);
+  assert.ok(result.messages.length<8);
+  assert.equal((await f.store.getMessage('kaka','long-0')).text,'合成历史内容'.repeat(200));
+  assert.equal(result.messages.at(-1).id,'long-7');
+});

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { jsonEstimate } from './context-pressure.mjs';
+import { jsonEstimate } from './context-budget.mjs';
 import { dialoguePrompts } from './dialogue-prompts.mjs';
 import { renderMaiBotPrompt } from './maibot-prompts.mjs';
 import { stickerContext } from './media.mjs';
@@ -682,7 +682,7 @@ export class CompanionLearning {
       if(!profile.model)fail('COMPANION_MODEL_REQUIRED');
       await this.guard(id,expected,signal);
       const raw=await this.generate(profile,learningProtocols[this.getLocale()==='en'?'en':'zh'].query,
-        {query,messages:messages.filter(message=>!message.contextExcluded).slice(-6).map(message=>project(message,this.getLocale()))},{signal,learningStage:'memory_query'});
+        {query,messages:messages.filter(message=>!message.contextExcluded).slice(-6).map(message=>project(message,this.getLocale()))},{signal,kind:'memory-recall',learningStage:'memory_query'});
       await this.guard(id,expected,signal);
       plan=parseJson(raw);
       if(!plan || !Array.isArray(plan.terms) || plan.terms.length>this.options.recallTerms || !Array.isArray(plan.kinds)

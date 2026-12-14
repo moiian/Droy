@@ -20,6 +20,7 @@ const {default:TokenMeter}=await import('@deepseek-ai/dsh-token-meter');
 const {default:Compaction}=await import('@deepseek-ai/dsh-compaction-basic');
 const {retirePlannerSnapshots}=await import('../companions/planner-snapshots.mjs');
 
+const {installPlannerAdmission,requestStats,smallWindowControls}=await import('../companions/context-pressure.mjs');
 class FixtureAdapter extends LlmAdapter {
   constructor(window,tool=false){super();this.window=window;this.tool=tool;this.calls=[];this.summaries=[];}
   async resolveModel(provider,model){return {provider,id:model,name:model,context:{contextWindow:this.window},defaultMaxTokens:2048};}
@@ -37,7 +38,7 @@ class FixtureAdapter extends LlmAdapter {
     yield {type:'finish',reason:{kind:'stop'}};
   }
 }
-async function fixture(t,{window=16384,auto=false,tool=false}={}){
+async function fixture(t,{window=16384,auto=false,tool=false,admission=false}={}){
   const ctx=new Context();
   t.after(()=>ctx.fiber.dispose());
   await ctx.plugin(Llm);
@@ -60,14 +61,15 @@ async function fixture(t,{window=16384,auto=false,tool=false}={}){
     assembly.contexts.push({name:'droy:shared-conversation',text:JSON.stringify({messages,...(snapshotText?{snapshotText}:{})}),interpolate:false});
     return assembly;
   },{prepend:true});
-  agent.ctx.on('agent/pre-step',async(payload,next)=>{
+  if(admission)installPlannerAdmission(ctx,id=>id===agent.id?agent:undefined).attach(agent);
+  else agent.ctx.on('agent/pre-step',async(payload,next)=>{
     if(payload.agent===agent){retirePlannerSnapshots(agent.session,payload);preStepPressure.push(ctx.tokenMeter.measure(agent.session).totalTokens);}return next();
   },{prepend:true});
-  async function send(text,n,snapshot=''){
+  async function send(text,n,snapshot='',expected='completed'){
     messages=n;snapshotText=snapshot;
     agent.followup(createUserMessage({content:[{type:'text',text}],source:{kind:'user'}}));
     await agent.whenIdle();
-    assert.equal(agent.session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed');
+    assert.equal(agent.session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,expected);
   }
   return {agent,adapter,send,meter:ctx.tokenMeter,preStepPressure};
 }
@@ -111,4 +113,17 @@ test('baseline reproduction: fresh large snapshot is absent from native pre-step
   assert.ok(priced+request.maxTokens>12288);
   assert.equal(adapter.summaries.length,0);
   console.log('admission-gap fixture',{preStep:preStepPressure.at(-1),requestEstimate:priced,output:request.maxTokens});
+});
+
+test('admitted giant snapshot is rejected before provider dispatch',async t=>{
+  const {adapter,send}=await fixture(t,{window:12288,auto:true,admission:true});
+  await send('A short synthetic fact.',1);
+  const calls=adapter.calls.length;
+  await send('Follow-up.',2,'long synthetic reply text '.repeat(2300),'error');
+  assert.equal(adapter.calls.length,calls);
+});
+test('explicit long output is preserved, CJK and visual estimates are nonzero',()=>{
+  assert.equal(smallWindowControls({}, {context:{contextWindow:32768},defaultMaxTokens:4096}).maxTokens,4096);
+  const stats=requestStats({messages:[{role:'user',content:[{type:'text',text:'汉'.repeat(1500)},{type:'image',attachment:{}}]}]});
+  assert.equal(stats.images,1);assert.ok(stats.estimatedInput>=3548);
 });
