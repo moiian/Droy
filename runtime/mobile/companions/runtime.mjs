@@ -1,4 +1,4 @@
-import { retirePlannerSnapshots } from './planner-snapshots.mjs';
+import { createContextTrace, installPlannerAdmission, historyBudget, smallWindowControls, requestStats, hardPressure, chatReplyReceipt } from './context-pressure.mjs';
 import { companionReplyText } from './reply-text.mjs';
 import { inputBatchDelay } from './input-timing.mjs';
 import { buildProactiveContext,proactiveDecisionPrompt,parseProactiveDecision,proactiveNextCheckAt } from './proactive-policy.mjs';
@@ -67,7 +67,8 @@ export class CompanionRuntime {
     this.notificationDeliveries=new Map();
     this.workspaceStarts=new Map();this.instanceStarts=new Map();
     this.contextSources=new Map();this.learningSignals=new Map();this.turnMemories=new Map();this.turnProfiles=new Map();this.plannerRevisions=new WeakMap();
-    this.learner=new CompanionLearning({store,memoryFor:id=>this.memory(id),generate:(...args)=>this.generate(...args),
+    this.contextTrace=createContextTrace();
+    this.learner=new CompanionLearning({store,memoryFor:id=>this.memory(id),generate:(profile,system,input,options)=>this.generate(profile,system,input,{...options,kind:options?.kind??'memory-learning'}),
       getProfile:id=>this.profileForUse(id,{requireModel:false}),
       getLocale:()=>this.locale(),getStickers:()=>this.catalog(),options:{learningUserMessages:this.options.learningMessages,factLearningUserMessages:this.options.factLearningMessages??1}});
     this.maintenance=installCompanionMaintenance(this);
@@ -183,6 +184,7 @@ export class CompanionRuntime {
       for (const owner of await this.store.listSessions(profile.id)) this.owners.set(owner.sessionId,owner);
     }
     this.installOwnership();
+    this.plannerAdmission=installPlannerAdmission(this.ctx,id=>this.restrictedAgents.get(id),this.contextTrace);
     this.ctx.on('agent/created',async ({agent}) => {
       return this.maintenance.run('agent-created',async()=>{
         const owner = this.owners.get(agent.id) ?? await this.store.sessionOwner(agent.id);
@@ -204,7 +206,13 @@ export class CompanionRuntime {
       }
     });
     this.ctx.on('session/event',(session,event) => {
-      if (event.type !== 'turn/end' || !this.ownsSession(session.id)) return;
+      if(!this.ownsSession(session.id))return;
+      if(this.contextTrace.enabled()&&['compaction/start','compaction/end'].includes(event.type)) {
+        const agent=this.restrictedAgents.get(session.id);
+        this.contextTrace.emit(event.type,session.id,{nativeEstimate:agent?.ctx.get('tokenMeter')?.measure(session).totalTokens,
+          ...(event.data.error?{error:event.data.error.code??'unknown'}:{})});
+      }
+      if(event.type!=='turn/end')return;
       this.finishTurn(this.owners.get(session.id),event).catch(error=>this.report(this.owners.get(session.id).companionId,error));
     });
     return this;
@@ -237,6 +245,7 @@ export class CompanionRuntime {
     const starting=(async()=>{
       await this.store.getProfile(id);
       const saved=await this.store.getState(id);
+      this.contextTrace.emit('restore', (await this.store.getProfile(id)).chatSessionId??id,{pending:saved.pendingMessageIds?.length??0,recovery:!!saved.chatNeedsReset||!!saved.replyDraft});
       if(state.chatCancelRevision!==cancelRevision||state.stopPending)return;
       const recoveringWait=saved.waitingUntil&&saved.pendingIntent?.kind==='wait'&&!saved.replyDraft;
       if((saved.chatNeedsReset&&!recoveringWait)||saved.replyDraft)await this.store.updateProfile(id,{chatSessionId:null});
@@ -346,8 +355,19 @@ export class CompanionRuntime {
     if(!model?.provider?.trim()||!model?.model?.trim())fail('COMPANION_MODEL_REQUIRED');
     return {...profile,model:structuredClone(model)};
   }
+  async contextBudget(id,signal) {
+    if(typeof this.ctx.llm.resolveModelInfo!=='function')return undefined;
+    const profile=await this.profileForUse(id,{requireModel:false}),model=profile.model;
+    if(!model)return undefined;
+    const info=await this.ctx.llm.resolveModelInfo(model.provider,model.model,signal);
+    return historyBudget(info?.context?.contextWindow);
+  }
+  prepareCompanionCall(model,signal,kind) {
+    return this.ctx.llm.prepareCall(model,signal,(controls,info)=>smallWindowControls(controls,info,kind));
+  }
   async context(id,owner,signal=this.lifetime.signal) {
-    const profile = await this.store.getProfile(id),page=await this.learner.contextMessages(id,{signal});
+    const profile = await this.store.getProfile(id),maxContextTokens=await this.contextBudget(id,signal);
+    const page=await this.learner.contextMessages(id,{signal,maxContextTokens});
     const state=page.state;
     const excluded = new Set(state.forgottenMessageIds ?? []);
     const messages = page.messages.filter(item=>!excluded.has(item.id) && item.status !== 'failed');
@@ -380,25 +400,32 @@ export class CompanionRuntime {
     }
     return result;
   }
-  async generate(profile,system,input,{signal,onDelta,messages,preparedCall,sessionId=profile.chatSessionId ?? 'companion:'+profile.id} = {}) {
+  async generate(profile,system,input,{signal,onDelta,messages,preparedCall,kind='unknown',sessionId=profile.chatSessionId ?? 'companion:'+profile.id} = {}) {
     signal=signal?AbortSignal.any([signal,this.lifetime.signal]):this.lifetime.signal;
     signal.throwIfAborted();
     const model=preparedCall?.config??(await this.profileForUse(profile.id)).model;
     signal.throwIfAborted();
     // Resolve once per model request. Later global/profile edits apply to the
     // next request, while this prepared stream keeps its selected route.
-    const prepared = preparedCall ?? await this.ctx.llm.prepareCall(model,signal);
+    const prepared = preparedCall ?? await this.prepareCompanionCall(model,signal,kind);
     const history=messages?.map(item=>item.role==='assistant'
       ?createAssistantMessage({content:item.content,source:{provider:model.provider,model:model.model}})
       :createUserMessage({content:item.content,source:{kind:'user'}}));
     let text = '', completed = false;
-    for await (const chunk of prepared.stream({...prepared.config,system,
-      messages:history??[message(typeof input==='string'?input:JSON.stringify(input))],
-      sessionId,signal})) {
+    const request={...prepared.config,system,messages:history??[message(typeof input==='string'?input:JSON.stringify(input))],sessionId,signal};
+    const window=prepared.context?.contextWindow;
+    const stats=requestStats(request),trace=this.contextTrace;
+    const stream=trace.stream(kind,request,{window},async function*(){
+      if(hardPressure(window,request.maxTokens,stats.estimatedInput)){
+        yield {type:'finish',reason:{kind:'error',failure:{code:'CONTEXT_WINDOW_EXCEEDED',message:'Context admission exceeded'}}};return;
+      }
+      yield* prepared.stream(request);
+    });
+    for await (const chunk of stream) {
       signal?.throwIfAborted();
       if (chunk.type === 'text-delta') { text += chunk.text; await onDelta?.(chunk.text); }
       if (chunk.type === 'finish') {
-        if (chunk.reason?.kind !== 'stop') fail(chunk.reason?.kind === 'aborted' ? 'COMPANION_CANCELLED' : 'COMPANION_MODEL_FAILED');
+        if (chunk.reason?.kind !== 'stop') fail(chunk.reason?.kind === 'aborted' ? 'COMPANION_CANCELLED' : chunk.reason?.failure?.code==='CONTEXT_WINDOW_EXCEEDED'?'COMPANION_CONTEXT_WINDOW_EXCEEDED':'COMPANION_MODEL_FAILED');
         completed = true;
       }
     }
@@ -473,27 +500,21 @@ export class CompanionRuntime {
         ...(['companion_reply','companion_emoji'].includes(tool.name)?{parameters:replyParameters(tool.parameters,locale)}:{})}));
       return assembly;
     },{prepend:true});
-    // preStep has already assembled the latest context; DSH will project it
-    // again after this hook. Retire only the previous scoped snapshots before
-    // measuring pressure and admitting the current one.
-    agent.ctx.on('agent/pre-step',async (payload,next) => {
-      if(payload.agent===agent)retirePlannerSnapshots(agent.session,payload);
-      return next();
-    },{prepend:true});
-    // A retry refreshes context without running preStep again.
-    agent.ctx.on('agent/request-error',async (payload,next) => {
-      const action=await next();
-      if(payload.agent===agent&&action?.kind==='retry'&&!payload.signal?.aborted)
-        retirePlannerSnapshots(agent.session,payload);
-      return action;
-    },{prepend:true});
-    agent.ctx.on('agent/request',async (_payload,next) => {
+    this.plannerAdmission?.attach(agent);
+    agent.ctx.on('agent/request',async (payload,next) => {
       const resolved = await next(),route = this.routes.get(agent);
       const {reasoningEffort:_previous,...request} = resolved;
-      return {...request,...route};
+      const config={...request,...route};
+      if(config.provider&&config.model&&typeof this.ctx.llm.resolveModelInfo==='function'){
+        const info=await this.ctx.llm.resolveModelInfo(config.provider,config.model,payload.signal);
+        return smallWindowControls(config,info,'planner');
+      }
+      return config;
     },{prepend:true});
     const register = (name,descriptionKey,parameters,execute) => agent.ctx.tools.register(defineTool({
-      name,description:this.copy()[descriptionKey],parameters,output:jsonOutput,
+      name,description:this.copy()[descriptionKey],parameters,output:name==='companion_reply'&&owner.kind==='chat'?{
+        ...jsonOutput,render:(_args,value)=>[{type:'text',text:JSON.stringify(chatReplyReceipt(value))}]
+      }:jsonOutput,
       execute:async (args,exec) => this.maintenance.run('tool:'+name,()=>{
         exec.signal?.throwIfAborted();
         const state=this.state(owner.companionId);
@@ -729,10 +750,10 @@ export class CompanionRuntime {
     if(args.quoteReply===true&&(!target||!['user','assistant'].includes(target.role)||target.type==='task'))fail('COMPANION_REPLY_SOURCE_REQUIRED');
     const generate=({system,messages,signal:requestSignal})=>this.generate(profile,system,null,
       {messages:messages.map(item=>({...item,content:typeof item.content==='string'?[{type:'text',text:item.content}]:item.content})),
-        signal:requestSignal??combined,sessionId:owner.sessionId});
+        signal:requestSignal??combined,sessionId:owner.sessionId,kind:'expression-selection'});
     const expressions=await selectExpressions({context,args,locale,generate,signal:combined,
       random:options.random,options:options.expression,profile});
-    const route=await this.profileForUse(id),preparedCall=await this.ctx.llm.prepareCall(route.model,combined);
+    const route=await this.profileForUse(id),preparedCall=await this.prepareCompanionCall(route.model,combined,'replyer');
     const visual=options.enableVisualMessage!==false&&(preparedCall.inputModalities
       ?preparedCall.inputModalities.includes('image'):options.enableVisualMessage===true);
     if(visual)for(const item of context.messages)for(const attachment of item.attachments??[]) {
@@ -745,7 +766,7 @@ export class CompanionRuntime {
     const request=buildReplyerRequest({profile,locale,context,args,expressions:expressions.prompt,kind:owner.kind,
       options:{...options,enableVisualMessage:visual,stickerCatalog:this.catalog()}});
     const text=companionReplyText(await this.generate(profile,request.system,null,{messages:request.messages.map(item=>({...item,
-      content:typeof item.content==='string'?[{type:'text',text:item.content}]:item.content})),signal:combined,sessionId:owner.sessionId,preparedCall}));
+      content:typeof item.content==='string'?[{type:'text',text:item.content}]:item.content})),signal:combined,sessionId:owner.sessionId,preparedCall,kind:'replyer'}));
     combined.throwIfAborted();
     if (owner.kind === 'work') {
       state.workResults ??= new Map(); state.workResults.set(owner.sessionId,text);
@@ -1047,6 +1068,7 @@ export class CompanionRuntime {
     try {
     if(this.closed||this.ctx.get('droyLifecycle')?.stopping)return;
     const id=owner.companionId,state=this.state(id);
+    this.contextTrace.emit('turn-end',owner.sessionId,{finish:event.data?.reason?.kind,action:state.turnAction??'none',pending:state.pending.length,delivered:state.delivered??0,error:event.data?.reason?.error?.code});
     if (owner.kind === 'work') {
       const result=state.workResults?.get(owner.sessionId);
       const completed=event.data?.reason?.kind === 'completed' && typeof result === 'string';
@@ -1246,7 +1268,7 @@ export class CompanionRuntime {
     const controller=new AbortController();state.proactiveAbort=controller;
     const signal=AbortSignal.any([controller.signal,this.lifetime.signal]);
     try {
-      const decision=parseProactiveDecision(await this.generate(profile,proactiveDecisionPrompt(this.locale()),context,{signal}),context);
+      const decision=parseProactiveDecision(await this.generate(profile,proactiveDecisionPrompt(this.locale()),context,{signal,kind:'proactive'}),context);
       signal.throwIfAborted();
       const current=await this.store.getState(id);
       if(state.revision!==revision||(current.memoryRevision??0)!==(saved.memoryRevision??0))return fallback;
@@ -1617,7 +1639,7 @@ export class CompanionRuntime {
   }
   async close() {
     if(this.closed)return;
-    this.closed=true;this.maintenance.close();this.lifetime.abort();this.restoreController?.();
+    this.closed=true;this.plannerAdmission?.stop();this.maintenance.close();this.lifetime.abort();this.restoreController?.();
     for (const state of this.states.values()) {clearTimeout(state.timer);clearTimeout(state.waitTimer);clearTimeout(state.proactiveTimer);for(const timer of state.workRecoveryTimers??[])clearTimeout(timer);state.replyAbort?.abort();}
     for (const handle of this.handles.values()) await (await handle).dispose();
     await Promise.allSettled([...this.background]);

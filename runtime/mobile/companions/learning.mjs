@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { jsonEstimate } from './context-pressure.mjs';
 import { dialoguePrompts } from './dialogue-prompts.mjs';
 import { renderMaiBotPrompt } from './maibot-prompts.mjs';
 import { stickerContext } from './media.mjs';
@@ -90,6 +91,28 @@ function project(message,locale='zh',stickers) {
 function activeMessages(messages, state,locale='zh',stickers) {
   const excluded = new Set(state.forgottenMessageIds ?? []);
   return messages.filter(message => !message.contextExcluded && !excluded.has(message.id) && message.status !== 'failed').map(message=>project(message,locale,stickers));
+}
+// A count threshold alone permits a few very long replies to fill a small
+// model window. Reuse the grounded rolling-summary transaction, choosing an
+// old prefix while retaining the latest two raw messages where possible.
+function summaryPrefix(page,state,options,maxContextTokens,locale,stickers) {
+  const count=page.messages.length;
+  const byCount=page.hasMore?count:count>=options.compactAfter?count-options.retainMessages:0;
+  if(!maxContextTokens)return byCount;
+  const summary={summary:state.summary??'',summaryState:state.summaryState??null};
+  const active=messages=>activeMessages(messages,state,locale,stickers);
+  const price=messages=>jsonEstimate({...summary,messages:active(messages)});
+  let desired=byCount;
+  if(price(page.messages)>maxContextTokens) {
+    const limit=page.hasMore?count:Math.max(0,count-2);
+    while(desired<limit&&price(page.messages.slice(desired))>maxContextTokens*0.75)desired++;
+  }
+  if(!desired)return 0;
+  // Bound each source batch separately. A single impossible source is not
+  // silently truncated; the caller can report the failure and preserve data.
+  while(desired>0&&price(page.messages.slice(0,desired))>maxContextTokens*1.5)desired--;
+  if(!desired)fail('COMPANION_CONTEXT_SOURCE_TOO_LARGE');
+  return desired;
 }
 function entryId(category, entry) {
   return entry.id ?? 'learned:' + category + ':' + fingerprint(learnedFields[category].map(field => entry[field])).slice(0,32);
@@ -444,10 +467,10 @@ export class CompanionLearning {
   }
   async summarize(profile,messages,state,{locale,signal}) {
     const raw=await this.generate(profile,dialoguePrompts[locale].summary+'\n'+learningProtocols[locale].summary,
-      {summary:state.summary || '',summaryState:state.summaryState ?? null,messages},{signal});
+      {summary:state.summary || '',summaryState:state.summaryState ?? null,messages},{signal,kind:'conversation-summary'});
     return structuredSummary(raw,messages,state.summaryState,this.options.summaryBytes,state.summary);
   }
-  async run(id,{signal,force=false,learn=true,compact=true}={}) {
+  async run(id,{signal,force=false,learn=true,compact=true,maxContextTokens}={}) {
     checkSignal(signal);
     const profile=await this.getProfile(id),initial=await this.store.getState(id),expected=revision(initial);
     const result={companionId:id,learned:false,compacted:false,processedThrough:initial.learnedThroughMessageId ?? null,factsThrough:initial.factsThroughMessageId ?? initial.learnedThroughMessageId ?? null,summaryThrough:initial.summaryThrough ?? null,hasMore:false};
@@ -570,9 +593,11 @@ export class CompanionLearning {
         const stale=(state.summaryRevision ?? 0)!==expected || state.summaryThrough===null;
         const after=baselineCursor(state,stale?null:state.summaryCursor);
         let page=await this.page(id,after);
-        if(page.messages.length<this.options.compactAfter&&!page.hasMore)break;
-        if(!page.hasMore)page=await this.store.listMessages(id,{after,limit:page.messages.length-this.options.retainMessages});
-        const messages=activeMessages(page.messages,state,this.getLocale(),this.getStickers()),previous=stale?{summary:'',summaryState:null}:state;
+        const previous=stale?{...state,summary:'',summaryState:null}:state;
+        const count=summaryPrefix(page,previous,this.options,maxContextTokens,this.getLocale(),this.getStickers());
+        if(!count)break;
+        if(count!==page.messages.length)page=await this.store.listMessages(id,{after,limit:count});
+        const messages=activeMessages(page.messages,state,this.getLocale(),this.getStickers());
         const summary=messages.length?await this.summarize(profile,messages,previous,{locale,signal}):{summary:previous.summary || '',summaryState:previous.summaryState ?? null};
         await this.guard(id,expected,signal);
         const last=page.messages.at(-1);
@@ -588,7 +613,7 @@ export class CompanionLearning {
       throw error;
     }
   }
-  async contextMessages(id,{signal}={}) {
+  async contextMessages(id,{signal,maxContextTokens}={}) {
     checkSignal(signal);
     const profile=await this.getProfile(id),initial=await this.store.getState(id),expected=revision(initial),enabled=profile.settings.memoryEnabled;
     while(true) {
@@ -603,18 +628,19 @@ export class CompanionLearning {
         contextState={...state,...transient,impressions:[],expressions:[],jargon:[],events:[]};
       }
       const after=baselineCursor(state,contextState.summaryCursor),page=await this.page(id,after);
-      if(!page.hasMore&&page.messages.length<this.options.compactAfter) {
+      const count=summaryPrefix(page,contextState,this.options,maxContextTokens,this.getLocale(),this.getStickers());
+      if(!count) {
         await this.guard(id,expected,signal,enabled);
         return {state:contextState,messages:activeMessages(page.messages,state,this.getLocale(),this.getStickers())};
       }
       if(enabled) {
-        const result=await this.maintain(id,{signal,learn:false});
+        const result=await this.maintain(id,{signal,learn:false,maxContextTokens});
         if(result.discarded)fail('COMPANION_LEARNING_STALE');
         const next=await this.guard(id,expected,signal);
         if(baselineCursor(next,next.summaryCursor)===after)fail('COMPANION_CONTEXT_COMPACTION_STALLED');
       } else {
         if(!profile.model)fail('COMPANION_MODEL_REQUIRED');
-        const prefix=page.hasMore?page:await this.store.listMessages(id,{after,limit:page.messages.length-this.options.retainMessages});
+        const prefix=count===page.messages.length?page:await this.store.listMessages(id,{after,limit:count});
         const messages=activeMessages(prefix.messages,state,this.getLocale(),this.getStickers()),locale=this.getLocale()==='en'?'en':'zh';
         const summary=messages.length?await this.summarize(profile,messages,contextState,{locale,signal}):{summary:contextState.summary || '',summaryState:contextState.summaryState ?? null};
         await this.guard(id,expected,signal,false);
