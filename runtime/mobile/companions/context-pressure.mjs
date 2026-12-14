@@ -1,4 +1,5 @@
 import { isAgentLoopRequest, CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm';
+import { toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction';
 import { retirePlannerSnapshots, retireFailedPlannerInputs } from './planner-snapshots.mjs';
 
 import {createContextTrace,smallWindow,requestStats,hardPressure,pressureThreshold} from './context-budget.mjs';
@@ -16,6 +17,31 @@ export function resolvePlannerCompactor(ctx,agent) {
   return typeof engine?.compactIfNeeded==='function'?engine:undefined;
 }
 const measurement=agent=>agent.ctx.get('tokenMeter')?.measure(agent.session);
+
+// Native overflow selection retains only the final surface node. After
+// AgentLoop admits the fresh user message and its runtime snapshot, that
+// final node can be the snapshot, not the user's question. Use the native
+// region transaction, but restrict this post-admission recovery to a
+// balanced historical prefix. Pre-step native automatic compaction remains
+// installed; this helper is only for Droy's local, admitted-request recovery.
+export function priorTurnCompactionRange(session,turn) {
+  const boundary=session.snapshotEvents().findLast(e=>e.type==='turn/start'&&e.data.turn===turn)?.seq;
+  if(boundary===undefined)return null;
+  const nodes=session.surface.nodes;
+  const start=session.eventAt(nodes[0])?.type==='system/message'?1:0;
+  if(start>=nodes.length||!toolPairingBalancedBefore(session,nodes[start]))return null;
+  let end=start-1;
+  for(let index=start;index<nodes.length;index++){
+    const seq=nodes[index],event=session.eventAt(seq);
+    if(!event)return null;
+    // Retiring an old snapshot creates a newer empty system node at its
+    // original position. Such non-wire nodes do not end the historical span.
+    if(seq>=boundary&&!(event.type==='system/message'&&session.deriveEventMessage(event)===null))break;
+    if(toolPairingBalancedAfter(session,seq))end=index;
+  }
+  return end<start?null:{start:nodes[start],end:nodes[end]};
+}
+
 const pressureCode='DROY_CONTEXT_PRESSURE';
 const imagePressureCode='DROY_IMAGE_PRESSURE';
 
@@ -139,17 +165,11 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
         const generation=agent.session.surface.replaceGeneration;
         const progress=()=>agent.session.surface.replaceGeneration>generation;
         let error;
-        const compact=async trigger=>{
-          try{await engine.compactIfNeeded(agent,trigger,payload.signal);}
-          catch(cause){error=cause?.code??'unknown';}
-        };
-        if(engine) {
-          const trigger=before>=plan.threshold&&engine.config?.auto!==false?'pressure':'context-overflow';
-          await compact(trigger);
-          // The native pressure meter can disagree with Droy's admitted
-          // request (or its routed policy). Escalate once on hard pressure
-          // when the ordinary call committed no replacement.
-          if(!payload.signal?.aborted&&plan.hard&&!progress()&&trigger==='pressure')await compact('context-overflow');
+        if(engine&&!payload.signal?.aborted) {
+          try {
+            const range=priorTurnCompactionRange(agent.session,step.turn);
+            if(range)await engine.compactRegion(range.start,range.end,agent,payload.signal);
+          }catch(cause){error=cause?.code??'unknown';}
         }
         const after=measurement(agent)?.totalTokens,nativeProgress=progress();
         let sharedProgress=false,sharedError;
