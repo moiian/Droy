@@ -9,7 +9,7 @@
     "ripgrep"
   ],
   "index_url": "https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages.gz",
-  "index_sha256": "b7bc495dd9853d7f4fd8a933faf323f9f9a096cdcf852409126c0705a832442b",
+  "index_sha256": "89288cc43c26f53d6549deffcc35a49d6f8c85135c8327f0408958357959bf87",
   "patchelf_version": "patchelf 0.19.2",
   "packages": [
     {
@@ -67,23 +67,23 @@
     },
     {
       "name": "ca-certificates",
-      "version": "1:2026.10.20-1",
+      "version": "1:2026.12.03",
       "architecture": "all",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/ca-certificates/ca-certificates_1:2026.10.20-1_all.deb",
-      "sha256": "ab8a7fe63293b455c02399ee125eb8a0041e430ccfdf89a5be8317522fdf9107",
-      "size": 110132,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/ca-certificates/ca-certificates_1:2026.12.03_all.deb",
+      "sha256": "88f0589eed0543064cf74b3c327e5dfe17a83dd00081e285c778872fddce7540",
+      "size": 103900,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://curl.se/docs/caextract.html"
     },
     {
       "name": "coreutils",
-      "version": "9.12",
+      "version": "9.12-1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/coreutils/coreutils_9.12_aarch64.deb",
-      "sha256": "bedfe9e57f6867232e8f5fee947efa23be20332c57e92d843b3ea155545d6b8b",
-      "size": 824156,
-      "depends": "libandroid-selinux, libandroid-support, libgmp, libiconv, openssl (>= 1:3.5.0-1)",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/coreutils/coreutils_9.12-1_aarch64.deb",
+      "sha256": "1ea5ec10c723e55e791a519b0b46a295c22b3cd37939ebedb2352a27f439f522",
+      "size": 826068,
+      "depends": "libandroid-selinux, libandroid-support, libgmp, libiconv, openssl (>= 1:4.1.1)",
       "resolved_dependencies": [
         "libandroid-selinux",
         "libandroid-support",
@@ -95,12 +95,12 @@
     },
     {
       "name": "curl",
-      "version": "8.23.0",
+      "version": "8.24.0-1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/curl/curl_8.23.0_aarch64.deb",
-      "sha256": "e57a9975a828eb48790bec0da950795af165aa714f6a33d266c45a4e2898aa85",
-      "size": 246160,
-      "depends": "libcurl (= 8.23.0)",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/c/curl/curl_8.24.0-1_aarch64.deb",
+      "sha256": "cce9ea69a61eef29e6343200f40a85d1a2192f7f62022a5327e21c03f79fe2c2",
+      "size": 248024,
+      "depends": "libcurl (= 8.24.0-1)",
       "resolved_dependencies": [
         "libcurl"
       ],
@@ -108,11 +108,11 @@
     },
     {
       "name": "dash",
-      "version": "0.5.13.5",
+      "version": "0.5.13.6",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/d/dash/dash_0.5.13.5_aarch64.deb",
-      "sha256": "02bb8b06db6616382e0baf9e63f11cb5fe82307dddf3f8880f6b39dbc808adc5",
-      "size": 70636,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/d/dash/dash_0.5.13.6_aarch64.deb",
+      "sha256": "92c970951a9e9720ad604398a0ee927830885ecfd47f4a77243934e268ce4bf7",
+      "size": 70672,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "http://gondor.apana.org.au/~herbert/dash/"
@@ -159,11 +159,11 @@
     },
     {
       "name": "gawk",
-      "version": "5.4.1",
+      "version": "5.4.2",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/g/gawk/gawk_5.4.1_aarch64.deb",
-      "sha256": "4f82f448d969e7f874d9d627af063a2da713d4c6540039a402cefbfc4976af1f",
-      "size": 928020,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/g/gawk/gawk_5.4.2_aarch64.deb",
+      "sha256": "4db0c3143544f8868beee8e32fcda5259684bf67cb3802dd45486c3d2d58e272",
+      "size": 928612,
       "depends": "libandroid-support, libgmp, libmpfr, readline",
       "resolved_dependencies": [
         "libandroid-support",
@@ -249,11 +249,11 @@
     },
     {
       "name": "libandroid-selinux",
-      "version": "14.0.0.11-1",
+      "version": "14.0.0.11-2",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-selinux/libandroid-selinux_14.0.0.11-1_aarch64.deb",
-      "sha256": "00afd8c34087c2864737b51fd9d104dc5e955f6ec3c0f50c0c7ef5b4a56866b9",
-      "size": 59624,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-selinux/libandroid-selinux_14.0.0.11-2_aarch64.deb",
+      "sha256": "bd12262a7adbad8b827a9ac9d43576e9eb5ecf419abb5ba4cc4ba48a20b6b7b7",
+      "size": 59252,
       "depends": "pcre2",
       "resolved_dependencies": [
         "pcre2"
@@ -295,30 +295,31 @@
     },
     {
       "name": "libcap-ng",
-      "version": "2:0.9.6",
+      "version": "2:1.0",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libc/libcap-ng/libcap-ng_2:0.9.6_aarch64.deb",
-      "sha256": "68e8e2a95e5ac061e40717654fe2014042d88bfa2b85455713ed992eb694f89d",
-      "size": 57472,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libc/libcap-ng/libcap-ng_2:1.0_aarch64.deb",
+      "sha256": "9441032cee44d798048497c45aa9a9bc0a6225f5d8367b3d5b832d6da341239a",
+      "size": 62672,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://people.redhat.com/sgrubb/libcap-ng/"
     },
     {
       "name": "libcurl",
-      "version": "8.23.0",
+      "version": "8.24.0-1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libc/libcurl/libcurl_8.23.0_aarch64.deb",
-      "sha256": "2011bb9709261bb3d5ecaa6672faa333be14cf48ad4af37031e3e365309557ac",
-      "size": 1043340,
-      "depends": "libnghttp2, libnghttp3, libngtcp2, libssh2, openssl (>= 1:3.2.1-1), zlib",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libc/libcurl/libcurl_8.24.0-1_aarch64.deb",
+      "sha256": "b3c1eda3d9a32abeb81086e795cddfb61d97158d3fa167b894718922e29179e0",
+      "size": 1057284,
+      "depends": "libnghttp2, libnghttp3, libngtcp2 (>= 1.26.0-1), libssh2, openssl (>= 1:4.1.1), zlib, zstd",
       "resolved_dependencies": [
         "libnghttp2",
         "libnghttp3",
         "libngtcp2",
         "libssh2",
         "openssl",
-        "zlib"
+        "zlib",
+        "zstd"
       ],
       "homepage": "https://curl.se/"
     },
@@ -337,22 +338,22 @@
     },
     {
       "name": "libiconv",
-      "version": "1.19",
+      "version": "1.19.1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libi/libiconv/libiconv_1.19_aarch64.deb",
-      "sha256": "fe9481b1dc101c6c3552943f25435109fd522aecc615ae49594f9fbee863bb37",
-      "size": 562724,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libi/libiconv/libiconv_1.19.1_aarch64.deb",
+      "sha256": "a1c6323eff4f660e16ae6f5832356444b3269c19a4f61146355a49e7c4be5ed1",
+      "size": 562252,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://www.gnu.org/software/libiconv/"
     },
     {
       "name": "libicu",
-      "version": "78.3",
+      "version": "79.1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libi/libicu/libicu_78.3_aarch64.deb",
-      "sha256": "f536403f65a08fe0df6e7304184e902d54def77d5c3bd5edfd9109d57601d276",
-      "size": 10210396,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libi/libicu/libicu_79.1_aarch64.deb",
+      "sha256": "83c980a010e957738e3567127801d66a1b9bd7e404a4fda98788048ee57d606c",
+      "size": 10312036,
       "depends": "libc++",
       "resolved_dependencies": [
         "libc++"
@@ -361,11 +362,11 @@
     },
     {
       "name": "liblzma",
-      "version": "5.8.4",
+      "version": "5.8.5",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libl/liblzma/liblzma_5.8.4_aarch64.deb",
-      "sha256": "44e95e6e60dddb3705e60a344a4f009a1085a210797342b721eaff41b44033c0",
-      "size": 194796,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libl/liblzma/liblzma_5.8.5_aarch64.deb",
+      "sha256": "941f2d822b81dd649ff921d14c024f7823ae55d9ddb085292634a9eb430b0de7",
+      "size": 197984,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://tukaani.org/xz/"
@@ -385,34 +386,34 @@
     },
     {
       "name": "libnghttp2",
-      "version": "1.70.0",
+      "version": "1.71.0",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libnghttp2/libnghttp2_1.70.0_aarch64.deb",
-      "sha256": "ab2e0a3408fe4934ffdf774bd5049a265db2e6db62dcb651baecbecfb81e3f0b",
-      "size": 95924,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libnghttp2/libnghttp2_1.71.0_aarch64.deb",
+      "sha256": "ae33e7b21e0636be8686b9b13a20e31267f047f69cb26b4befd70c9a9bae221e",
+      "size": 96396,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://nghttp2.org/"
     },
     {
       "name": "libnghttp3",
-      "version": "1.18.0",
+      "version": "1.19.0",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libnghttp3/libnghttp3_1.18.0_aarch64.deb",
-      "sha256": "0be2ee96def3608afaf24eb0b4b55f3484a37c95ea21bb1d6d85c7d543467603",
-      "size": 69668,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libnghttp3/libnghttp3_1.19.0_aarch64.deb",
+      "sha256": "8bb6fa31f9281cd48047ec9a571cadf153538f5b38f0203ad7a4e221344b14a6",
+      "size": 69948,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://nghttp2.org/nghttp3/"
     },
     {
       "name": "libngtcp2",
-      "version": "1.25.0",
+      "version": "1.26.0-1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libngtcp2/libngtcp2_1.25.0_aarch64.deb",
-      "sha256": "f471bad7f4329b6b0b4aedf124e0a23a35f6ac99bfbae73304136f8bfd570fc3",
-      "size": 174068,
-      "depends": "openssl",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libn/libngtcp2/libngtcp2_1.26.0-1_aarch64.deb",
+      "sha256": "b6323bea0e0c758092ebfda42fca02da224acd36ac220f50b3a8403a4624b705",
+      "size": 175100,
+      "depends": "openssl (>= 1:4.1.1)",
       "resolved_dependencies": [
         "openssl"
       ],
@@ -433,11 +434,11 @@
     },
     {
       "name": "libsqlite",
-      "version": "3.54.1",
+      "version": "3.55.0",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libs/libsqlite/libsqlite_3.54.1_aarch64.deb",
-      "sha256": "0856cac8cc87f6e112f2eef4fcac6ad5cb08209ecb7cc260f997874fc186a3c0",
-      "size": 768964,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libs/libsqlite/libsqlite_3.55.0_aarch64.deb",
+      "sha256": "0c8374c392f60b43eb61437dae1b30d1a45807960a6b80f356a398b6b722ea3a",
+      "size": 691112,
       "depends": "zlib",
       "resolved_dependencies": [
         "zlib"
@@ -446,12 +447,12 @@
     },
     {
       "name": "libssh2",
-      "version": "1.11.1-2",
+      "version": "1.11.1-3",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libs/libssh2/libssh2_1.11.1-2_aarch64.deb",
-      "sha256": "1add4e0a926b848814e7e2f1817ea28b123c54cabd5bbc4e5cfd65291cbad84e",
-      "size": 219220,
-      "depends": "openssl, zlib",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/libs/libssh2/libssh2_1.11.1-3_aarch64.deb",
+      "sha256": "7116d89d473ea508412204f9ee3cb318274bacd96b49218b3d4193778aa3e0f8",
+      "size": 219300,
+      "depends": "openssl (>= 1:4.1.1), zlib",
       "resolved_dependencies": [
         "openssl",
         "zlib"
@@ -471,11 +472,11 @@
     },
     {
       "name": "nodejs-lts",
-      "version": "24.22.1",
+      "version": "24.24.0-1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/n/nodejs-lts/nodejs-lts_24.22.1_aarch64.deb",
-      "sha256": "c4aae57009e4398613807d77ff395026455fe03b6d9d8a29f929212b04f74719",
-      "size": 9997704,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/n/nodejs-lts/nodejs-lts_24.24.0-1_aarch64.deb",
+      "sha256": "b7c171b8f490714933be33d522877fd933c49383e75646bb362019b2154a8678",
+      "size": 10026388,
       "depends": "libc++, openssl, c-ares, libicu, libsqlite, zlib",
       "resolved_dependencies": [
         "libc++",
@@ -489,11 +490,26 @@
     },
     {
       "name": "openssl",
-      "version": "1:3.6.5",
+      "version": "1:4.1.1",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/o/openssl/openssl_1:3.6.5_aarch64.deb",
-      "sha256": "a2fb7856875e63ef6b90442752e05974813372c3ca86d2513a78ea43c67a0f8b",
-      "size": 2482764,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/o/openssl/openssl_1:4.1.1_aarch64.deb",
+      "sha256": "7fc9cc8ce4e8212cabb70d782dbfdebffab1a42a5f9aee15b706be19e51a5368",
+      "size": 2540828,
+      "depends": "ca-certificates, openssl3, zlib",
+      "resolved_dependencies": [
+        "ca-certificates",
+        "openssl3",
+        "zlib"
+      ],
+      "homepage": "https://www.openssl.org/"
+    },
+    {
+      "name": "openssl3",
+      "version": "3.6.5",
+      "architecture": "aarch64",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/o/openssl3/openssl3_3.6.5_aarch64.deb",
+      "sha256": "8efc6eb4dc623d669ede8da9c05a52e263ea676d394cc6560cfade0d55ffdcf4",
+      "size": 2482728,
       "depends": "ca-certificates, zlib",
       "resolved_dependencies": [
         "ca-certificates",
@@ -556,22 +572,22 @@
     },
     {
       "name": "resolv-conf",
-      "version": "1.3",
-      "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/resolv-conf/resolv-conf_1.3_aarch64.deb",
-      "sha256": "ab541abac8e0c81709cd7ca4a02bcfa0d60ba1f4bfe7fd6dce4a694a4a9dfffa",
-      "size": 976,
+      "version": "1.3-1",
+      "architecture": "all",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/resolv-conf/resolv-conf_1.3-1_all.deb",
+      "sha256": "0305ab0dfde3fdc5adafb673f4b920d20f4532a19cbfa9981429e2428601e974",
+      "size": 1012,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://man7.org/linux/man-pages/man5/resolv.conf.5.html"
     },
     {
       "name": "ripgrep",
-      "version": "15.2.0",
+      "version": "16.0.0",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/ripgrep/ripgrep_15.2.0_aarch64.deb",
-      "sha256": "38e28bc297000517b24702568a483eca7dc3323eb6bdccc9033f031776bdcc6c",
-      "size": 1216572,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/r/ripgrep/ripgrep_16.0.0_aarch64.deb",
+      "sha256": "b24d44fd66baf62aeee78c12fabe9dcac6424add0daa271645312d4276be9f59",
+      "size": 1244464,
       "depends": "pcre2",
       "resolved_dependencies": [
         "pcre2"
@@ -715,12 +731,12 @@
     },
     {
       "name": "xz-utils",
-      "version": "5.8.4",
+      "version": "5.8.5",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/x/xz-utils/xz-utils_5.8.4_aarch64.deb",
-      "sha256": "c26e35d5393d4ad59d7bfbac93570d418996e69bc160458bee0e165844ae56e8",
-      "size": 71352,
-      "depends": "liblzma (= 5.8.4)",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/x/xz-utils/xz-utils_5.8.5_aarch64.deb",
+      "sha256": "a072317e6bfcd3924c4d308c74913fc09662cbdc3c4772fe8aaf2e6b67cfc354",
+      "size": 71384,
+      "depends": "liblzma (= 5.8.5)",
       "resolved_dependencies": [
         "liblzma"
       ],
@@ -728,22 +744,36 @@
     },
     {
       "name": "zlib",
-      "version": "1.3.2",
+      "version": "1.4",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/z/zlib/zlib_1.3.2_aarch64.deb",
-      "sha256": "75e7d0af17fcc3b40004309fdc00a1ddb9ae08346dce5e269902c34ac3966ac9",
-      "size": 62840,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/z/zlib/zlib_1.4_aarch64.deb",
+      "sha256": "e3027565ae50bcd8ba5113c988b589754ae192c9cc3e6afbe3e4ed7c06b2598e",
+      "size": 63780,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://www.zlib.net/"
+    },
+    {
+      "name": "zstd",
+      "version": "1.6.0",
+      "architecture": "aarch64",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/z/zstd/zstd_1.6.0_aarch64.deb",
+      "sha256": "c487af7d68664585cc5187330acc7a7a054614cb742fcbb1d8a62e214bb3368a",
+      "size": 321312,
+      "depends": "liblzma, zlib",
+      "resolved_dependencies": [
+        "liblzma",
+        "zlib"
+      ],
+      "homepage": "https://github.com/facebook/zstd"
     }
   ],
   "supplemental_notices": [
     {
       "package": "libicu",
       "filename": "LICENSE.upstream",
-      "url": "https://raw.githubusercontent.com/unicode-org/icu/release-78.3/LICENSE",
-      "sha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af"
+      "url": "https://raw.githubusercontent.com/unicode-org/icu/release-79.1/LICENSE",
+      "sha256": "e09827667e0bb3c808b2a463548ba814a5e6249b67353234d70c8dfc2bcc417d"
     },
     {
       "package": "libc++",
@@ -756,16 +786,6 @@
       "filename": "LICENSE.upstream",
       "url": "https://raw.githubusercontent.com/PCRE2Project/pcre2/pcre2-10.49/LICENCE.md",
       "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811"
-    }
-  ],
-  "index_extensions": [
-    {
-      "roots": [
-        "bash",
-        "ripgrep"
-      ],
-      "index_url": "https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages.gz",
-      "index_sha256": "e10c9aac5e4276942b51c3f69071515c52ca67fbb7272a24b0f459ff8d0d0117"
     }
   ]
 }
