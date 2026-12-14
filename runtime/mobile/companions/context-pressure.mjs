@@ -1,5 +1,5 @@
 import { isAgentLoopRequest, CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm';
-import { retirePlannerSnapshots } from './planner-snapshots.mjs';
+import { retirePlannerSnapshots, retireFailedPlannerInputs } from './planner-snapshots.mjs';
 
 import {createContextTrace,smallWindow,requestStats,hardPressure,pressureThreshold} from './context-budget.mjs';
 export * from './context-budget.mjs';
@@ -114,6 +114,8 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
     agent.ctx.on('agent/pre-step',async(payload,next)=>{
       if(payload.agent===agent){
         position(agent,payload.turn,payload.step);
+        const retiredInputs=retireFailedPlannerInputs(agent.session,payload);
+        if(retiredInputs)trace.emit('retry-input-dedup',agent.id,{turn:payload.turn,step:payload.step,retiredInputs});
         retirePlannerSnapshots(agent.session,payload);
       }
       return next();

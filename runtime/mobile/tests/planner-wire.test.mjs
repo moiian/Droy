@@ -212,3 +212,24 @@ test('hard admission recovers with native auto disabled, re-admits a registered 
   assert.ok(agent.session.snapshotEvents().some(e=>e.type==='user/message'&&e.data.content.some(b=>b.type==='text'&&b.text.includes('Synthetic earlier turn 1'))));
   assert.ok(agent.session.snapshotEvents().some(e=>e.type==='tool/result'),'durable tool results survive');
 });
+
+test('manual retry of the same failed companion input does not accumulate live envelopes across turns',async t=>{
+  const events=[];
+  const trace={emit:(event,_session,fields)=>events.push({event,...fields}),async *stream(_kind,_request,_meta,next){yield* next();}};
+  const {agent,adapter,send}=await fixture(t,{window:16384,auto:false,admission:true,trace});
+  const input=JSON.stringify({userMessages:[{id:'retry-fixture-id',text:'The same unanswered fictional question.',type:'text'}]});
+  const oversized='不可拟合的合成上下文。'.repeat(2200);
+  const liveCopies=()=>agent.session.deriveMessages().filter(m=>m.source?.kind==='user'&&m.content[0]?.text===input).length;
+  for(let n=1;n<=4;n++){
+    await send(input,n,oversized,'error');
+    assert.equal(liveCopies(),1,'exactly one live copy after each failed manual retry');
+    assert.equal(adapter.calls.length,0);
+  }
+  assert.equal(events.filter(e=>e.event==='retry-input-dedup').length,3);
+  await send(input,5,'Synthetic now-fit shared history.');
+  assert.equal(liveCopies(),1);
+  assert.equal(adapter.calls.length,1);
+  assert.equal(snapshots(adapter.calls[0].messages).length,1);
+  assert.equal(agent.session.snapshotEvents().filter(e=>e.type==='user/message'&&e.data.content[0]?.text===input).length,5,'all original attempts remain in durable log');
+  assert.equal(agent.session.snapshotEvents().filter(e=>e.type==='turn/start').length,5,'same Planner session, no reset');
+});

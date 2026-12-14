@@ -472,6 +472,11 @@ export class CompanionRuntime {
   }
   async decorate(agent,owner) {
     if (this.decorated.has(agent)) return;
+    // agents.create/resume is the low-level factory: meta.agentPreset is
+    // persisted identity, not composition. The API session controller mounts
+    // the preset in setup; owned companions bypass that controller.
+    const presets=this.ctx.get('agentPresets');
+    if(presets&&!presets.composedPreset(agent.ctx))await presets.mount(agent.ctx,'standard');
     agent.ctx.tools.restrict({allow:agent.ctx.tools.schemas().filter(tool=>['web_search','web_fetch'].includes(tool.name)).map(tool=>tool.name)});
     agent.ctx.tools.guard(exec => COMPANION_TOOLS.has(exec.name)&&!(owner.kind==='work'&&CHAT_ONLY_TOOLS.has(exec.name))
       ? undefined : 'COMPANION_TOOL_NOT_ALLOWED');

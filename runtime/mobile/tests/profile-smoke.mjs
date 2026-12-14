@@ -165,6 +165,7 @@ try {
  const companions=ctx.get('droyCompanions'),companionId=initialCompanions[0].id;
  await companions.store.updateProfile(companionId,{model:{provider:'fixture',model:'fixture'},settings:{memoryEnabled:false,proactiveEnabled:false}});
  const companionAgent=await companions.agent(companionId);
+ assert.equal(ctx.agentPresets.composedPreset(companionAgent.ctx),'standard','low-level companion creation must actually mount Standard');
  const {resolvePlannerCompactor}=await import(new URL('../../generated/dsh/mobile/companions/context-pressure.mjs',import.meta.url));
  const companionEngine=resolvePlannerCompactor(companions.ctx,companionAgent);
  assert.ok(companionEngine,'owned companion resolves its actual preset compactor from the production host scope');
