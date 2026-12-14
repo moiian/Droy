@@ -13,8 +13,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  context-preflight:
     if: github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked DSH dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
+      - name: Context and companion regression
+        run: node --test runtime/mobile/tests/profile-parity.test.mjs runtime/mobile/tests/planner-snapshots.test.mjs runtime/mobile/tests/companion-runtime.test.mjs runtime/mobile/tests/planner-wire.test.mjs runtime/mobile/tests/companion-learning.test.mjs runtime/mobile/tests/companion-maibot-prompts.test.mjs
+  build:
+    needs: context-preflight
+    if: github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability' && !contains(github.event.head_commit.message, '[context-probe]')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

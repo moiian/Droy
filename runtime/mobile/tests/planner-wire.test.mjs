@@ -53,21 +53,23 @@ async function fixture(t,{window=16384,auto=false,tool=false}={}){
   await ctx.plugin(AgentLoop,{agents:[]});
   const agent=await ctx.agentLoop.create('fixture-loop-'+window,{provider:'fixture',model:'fixture',maxTokens:2048},{});
   let messages=1;
+  const preStepPressure=[];
+  let snapshotText='';
   agent.ctx.on('system-prompt/assemble',async (_assembly,_context,next)=>{
     const assembly=await next();
-    assembly.contexts.push({name:'droy:shared-conversation',text:JSON.stringify({messages}),interpolate:false});
+    assembly.contexts.push({name:'droy:shared-conversation',text:JSON.stringify({messages,...(snapshotText?{snapshotText}:{})}),interpolate:false});
     return assembly;
   },{prepend:true});
   agent.ctx.on('agent/pre-step',async(payload,next)=>{
-    if(payload.agent===agent)retirePlannerSnapshots(agent.session,payload);return next();
+    if(payload.agent===agent){retirePlannerSnapshots(agent.session,payload);preStepPressure.push(ctx.tokenMeter.measure(agent.session).totalTokens);}return next();
   },{prepend:true});
-  async function send(text,n){
-    messages=n;
+  async function send(text,n,snapshot=''){
+    messages=n;snapshotText=snapshot;
     agent.followup(createUserMessage({content:[{type:'text',text}],source:{kind:'user'}}));
     await agent.whenIdle();
     assert.equal(agent.session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,'completed');
   }
-  return {agent,adapter,send,meter:ctx.tokenMeter};
+  return {agent,adapter,send,meter:ctx.tokenMeter,preStepPressure};
 }
 const snapshots=messages=>messages.filter(m=>m.source?.kind==='runtime-context'&&m.source.sections?.some(s=>s.name==='droy:shared-conversation'));
 test('real AgentLoop re-admits one current snapshot, preserving the real tool pair',async t=>{
@@ -97,4 +99,16 @@ for(const window of [16384,32768])test('real DSH compaction call uses 1024 outpu
   assert.equal(last.maxTokens,2048);
   assert.equal(snapshots(last.messages).length,1);
   assert.ok(last.messages.some(m=>m.content.some(b=>b.type==='text'&&b.text.includes('blue bicycle'))));
+});
+
+test('baseline reproduction: fresh large snapshot is absent from native pre-step pressure',async t=>{
+  const {adapter,send,preStepPressure,meter,agent}=await fixture(t,{window:12288,auto:true});
+  await send('A short synthetic fact.',1);
+  await send('A short follow-up.',2,'long synthetic reply text '.repeat(2300));
+  const request=adapter.calls.at(-1);
+  const priced=request.messages.reduce((n,m)=>n+meter.estimateMessage(m),0);
+  assert.ok(preStepPressure.at(-1)<6144);
+  assert.ok(priced+request.maxTokens>12288);
+  assert.equal(adapter.summaries.length,0);
+  console.log('admission-gap fixture',{preStep:preStepPressure.at(-1),requestEstimate:priced,output:request.maxTokens});
 });
