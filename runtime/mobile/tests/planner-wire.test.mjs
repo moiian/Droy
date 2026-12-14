@@ -127,3 +127,11 @@ test('explicit long output is preserved, CJK and visual estimates are nonzero',(
   const stats=requestStats({messages:[{role:'user',content:[{type:'text',text:'汉'.repeat(1500)},{type:'image',attachment:{}}]}]});
   assert.equal(stats.images,1);assert.ok(stats.estimatedInput>=3548);
 });
+
+test('Replyer image selection protects current and explicitly targeted images',async()=>{
+  const {replyImageIds}=await import('../companions/context-budget.mjs');
+  const msgs=Array.from({length:6},(_,i)=>({id:'m'+i,role:'user',attachments:[{id:'i'+i,mediaType:'image/png'}]}));
+  const selected=replyImageIds(msgs,{window:16384,cap:2048,targetId:'m0',inFlightIds:['m4','m5']});
+  assert.deepEqual([...selected],['i0','i4','i5']);
+  assert.equal(msgs[0].attachments[0].id,'i0');
+});

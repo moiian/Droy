@@ -1,4 +1,4 @@
-import { createContextTrace, installPlannerAdmission, historyBudget, smallWindowControls, requestStats, hardPressure, chatReplyReceipt } from './context-pressure.mjs';
+import { createContextTrace, installPlannerAdmission, historyBudget, smallWindowControls, requestStats, hardPressure, chatReplyReceipt, replyImageIds } from './context-pressure.mjs';
 import { companionReplyText } from './reply-text.mjs';
 import { inputBatchDelay } from './input-timing.mjs';
 import { buildProactiveContext,proactiveDecisionPrompt,parseProactiveDecision,proactiveNextCheckAt } from './proactive-policy.mjs';
@@ -360,7 +360,7 @@ export class CompanionRuntime {
     const profile=await this.profileForUse(id,{requireModel:false}),model=profile.model;
     if(!model)return undefined;
     const info=await this.ctx.llm.resolveModelInfo(model.provider,model.model,signal);
-    return historyBudget(info?.context?.contextWindow);
+    return historyBudget(info?.context?.contextWindow,model.maxTokens??info?.defaultMaxTokens??2048);
   }
   prepareCompanionCall(model,signal,kind) {
     return this.ctx.llm.prepareCall(model,signal,(controls,info)=>smallWindowControls(controls,info,kind));
@@ -503,7 +503,7 @@ export class CompanionRuntime {
     this.plannerAdmission?.attach(agent);
     agent.ctx.on('agent/request',async (payload,next) => {
       const resolved = await next(),route = this.routes.get(agent);
-      const {reasoningEffort:_previous,...request} = resolved;
+      const {reasoningEffort:_previous,maxTokens:_previousCap,...request} = resolved;
       const config={...request,...route};
       if(config.provider&&config.model&&typeof this.ctx.llm.resolveModelInfo==='function'){
         const info=await this.ctx.llm.resolveModelInfo(config.provider,config.model,payload.signal);
@@ -756,8 +756,9 @@ export class CompanionRuntime {
     const route=await this.profileForUse(id),preparedCall=await this.prepareCompanionCall(route.model,combined,'replyer');
     const visual=options.enableVisualMessage!==false&&(preparedCall.inputModalities
       ?preparedCall.inputModalities.includes('image'):options.enableVisualMessage===true);
+    const selectedImages=replyImageIds(context.messages,{targetId:replyTo,inFlightIds:state.inFlightIds,window:preparedCall.context?.contextWindow,cap:preparedCall.config.maxTokens});
     if(visual)for(const item of context.messages)for(const attachment of item.attachments??[]) {
-      if(attachment.mediaType?.startsWith('image/')) {
+      if(attachment.mediaType?.startsWith('image/')&&(!selectedImages||selectedImages.has(attachment.id))) {
         const verified=await readSharedAttachment({ctx:this.ctx,store:this.store,companionId:id,
           attachmentId:attachment.id,signal:combined,locale});
         if(verified.kind==='image')attachment.ref=verified.attachment;

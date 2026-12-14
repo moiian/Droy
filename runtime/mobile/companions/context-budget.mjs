@@ -13,7 +13,21 @@ export function textEstimate(text='') {
 }
 export const jsonEstimate=value=>textEstimate(JSON.stringify(value)??'');
 export const smallWindow=window=>Number.isSafeInteger(window)&&window>0&&window<=32768;
-export const historyBudget=window=>smallWindow(window)?Math.max(512,Math.floor((window-2048)*0.4)):undefined;
+export const historyBudget=(window,cap=2048)=>smallWindow(window)?Math.max(512,Math.floor((window-cap)*0.4)):undefined;
+// Unknown visual tokenizer fallback, not exact model tokenization.
+export const imageEstimate=2048;
+export const imageAllowance=(window,cap=2048)=>smallWindow(window)?Math.max(1,Math.floor((window-cap)*0.35/imageEstimate)):undefined;
+export function replyImageIds(messages,{targetId,inFlightIds=[],window,cap}={}){
+  const limit=imageAllowance(window,cap);
+  if(limit===undefined)return null;
+  const latest=messages.findLast(m=>m.role==='user')?.id;
+  const preferred=new Set([targetId,latest,...inFlightIds]);
+  const ids=new Set();
+  const images=m=>(m.attachments??[]).filter(a=>a.mediaType?.startsWith('image/'));
+  for(const m of messages)if(preferred.has(m.id))for(const a of images(m))ids.add(a.id);
+  for(const m of [...messages].reverse())for(const a of images(m))if(ids.size<limit)ids.add(a.id);
+  return ids;
+}
 export function smallWindowControls(controls,info,kind='planner') {
   if(!smallWindow(info?.context?.contextWindow)||!['planner','replyer','conversation-summary'].includes(kind))return controls;
   const limit=kind==='conversation-summary'?1024:2048;
@@ -24,7 +38,7 @@ export function requestStats(request) {
   for(const m of request.messages??[]) {
     let cost=8;
     for(const block of m.content??[]) {
-      if(block.type==='image'){images++;cost+=2048;continue;}
+      if(block.type==='image'){if(block.offloaded===true){cost+=32;continue;}images++;cost+=imageEstimate;continue;}
       if(block.type==='tool-call')toolCalls++;
       cost+=8+textEstimate(typeof block.text==='string'?block.text:JSON.stringify(block));
     }
@@ -49,11 +63,11 @@ export function chatReplyReceipt(value) {
 
 // No text, raw model/provider IDs, paths, external addresses, source IDs,
 // or error messages are written. Local opt-in marker; bounded log, no upload.
-const events=new Set(['request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end']);
+const events=new Set(['request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload']);
 const kinds=new Set(['planner','replyer','conversation-summary','compaction','memory-learning','memory-recall','expression-selection','sticker-selection','proactive','unknown']);
 const finishKinds=new Set(['stop','tool-calls','max-tokens','error','aborted','completed','blocked','cancelled','unknown']);
-const errorCodes=new Set(['CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE']);
-const numericFields=['turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs'];
+const errorCodes=new Set(['CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','DROY_IMAGE_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE']);
+const numericFields=['turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages'];
 const safeError=value=>errorCodes.has(value)?value:'unknown';
 export function createContextTrace(home=process.env.DSH_HOME) {
   const directory=home?join(home,'logs'):null,marker=directory?join(directory,'context-trace.enabled'):null;
