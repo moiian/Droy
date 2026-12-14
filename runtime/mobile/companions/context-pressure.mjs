@@ -46,7 +46,7 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
     const stats=requestStats(request,ctx.llm.imageRequestPricing?.(request.provider,request.model)),nativeEstimate=meter?.totalTokens;
     const cap=request.maxTokens,estimate=Math.max(stats.estimatedInput,nativeEstimate??0);
     const threshold=smallWindow(window)&&Number.isSafeInteger(cap)?pressureThreshold(window,cap):undefined;
-    const meta={window,nativeEstimate,threshold,turn:step?.turn,step:step?.step};
+    const meta={...stats,window,nativeEstimate,threshold,turn:step?.turn,step:step?.step};
     let rejected;
     if(!request.signal?.aborted&&smallWindow(window)) {
       if(planner&&step&&!step.imageHandled&&stats.images>0&&estimate+cap+4096>window) {

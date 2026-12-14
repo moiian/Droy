@@ -142,8 +142,8 @@ const testImage=name=>({type:'image',attachment:{attachmentId:'sha256:'+'a'.repe
 test('real AgentLoop offloads old image occurrences under pressure and protects the new image',async t=>{
   const {adapter,agent,send}=await fixture(t,{window:16384,auto:true,admission:true,visual:true});
   await send('First synthetic image.',1,'','completed',[testImage('old-a'),testImage('old-b')]);
-  await send('Next synthetic image.',2,'','completed',[testImage('old-c')]);
-  await send('Compare a new synthetic image.',3,'','completed',[testImage('current')]);
+  await send('Next synthetic image.',2,'','completed',[testImage('old-c'),testImage('old-d')]);
+  await send('Compare a new synthetic image.',3,'','completed',[testImage('current'),testImage('current-b')]);
   const events=agent.session.snapshotEvents();
   assert.ok(events.some(e=>e.type==='image/offload'));
   const last=adapter.calls.at(-1);
@@ -154,4 +154,24 @@ test('real AgentLoop offloads old image occurrences under pressure and protects 
 test('provider-declared image pricing supersedes fallback',()=>{
   const stats=requestStats({messages:[{role:'user',content:[testImage('test')]}]}, {priceImages:()=>[{visualTokens:321,text:'visual placeholder'}]});
   assert.equal(stats.visualTokens,321);
+});
+
+test('local context trace is opt-in and emits only fixed diagnostic fields',async t=>{
+  const {mkdtemp,mkdir,writeFile,readFile,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {createContextTrace}=await import('../companions/context-budget.mjs');
+  const home=await mkdtemp(join(tmpdir(),'droy-context-trace-'));
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  const trace=createContextTrace(home);
+  assert.equal(trace.enabled(),false);
+  await mkdir(join(home,'logs'));
+  await writeFile(join(home,'logs','context-trace.enabled'),'');
+  const request={provider:'SECRET_PROVIDER',model:'SECRET_MODEL',sessionId:'SECRET_SESSION',maxTokens:2048,system:'SECRET_SYSTEM',messages:[{role:'user',content:[{type:'text',text:'SECRET_CHAT'}]}]};
+  for await(const _ of trace.stream('replyer',request,{window:16384},async function*(){yield {type:'usage',usage:{inputTokens:123,outputTokens:45,unexpected:'SECRET_USAGE'}};yield {type:'finish',reason:{kind:'error',failure:{code:'SECRET_CODE',message:'SECRET_ERROR'}}};})){}
+  const raw=await readFile(join(home,'logs','context-trace.jsonl'),'utf8');
+  assert.ok(!raw.includes('SECRET_'));
+  const [start,end]=raw.trim().split('\n').map(JSON.parse);
+  assert.equal(start.outputCap,2048);assert.equal(end.inputTokens,123);assert.equal(end.error,'unknown');
+  assert.equal(start.session,end.session);assert.equal(start.request,end.request);
 });

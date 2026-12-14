@@ -109,7 +109,7 @@ export function createContextTrace(home=process.env.DSH_HOME) {
     if(!enabled()){yield* next();return;}
     const requestId=++serial,started=Date.now(),session=request.sessionId;
     const shared={kind:kinds.has(kind)?kind:'unknown',request:requestId,route:JSON.stringify([request.provider,request.model]),...meta};
-    emit('request-start',session,{...shared,...requestStats(request),outputCap:request.maxTokens});
+    emit('request-start',session,{...requestStats(request),...shared,outputCap:request.maxTokens});
     let usage,finish='unknown',error;
     try {
       for await(const chunk of next()) {

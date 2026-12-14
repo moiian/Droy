@@ -415,7 +415,7 @@ export class CompanionRuntime {
     const request={...prepared.config,system,messages:history??[message(typeof input==='string'?input:JSON.stringify(input))],sessionId,signal};
     const window=prepared.context?.contextWindow;
     const stats=requestStats(request,this.ctx.llm.imageRequestPricing?.(request.provider,request.model)),trace=this.contextTrace;
-    const stream=trace.stream(kind,request,{window},async function*(){
+    const stream=trace.stream(kind,request,{...stats,window},async function*(){
       if(hardPressure(window,request.maxTokens,stats.estimatedInput)){
         yield {type:'finish',reason:{kind:'error',failure:{code:'CONTEXT_WINDOW_EXCEEDED',message:'Context admission exceeded'}}};return;
       }
