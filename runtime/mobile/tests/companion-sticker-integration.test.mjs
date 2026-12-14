@@ -81,6 +81,18 @@ async function fixture(t, { locale = 'en' } = {}) {
   return { directory, store, runtime, library, owner, api, request, url, handled };
 }
 
+test('context history budget supports an absent resolver and retains the resolved model allowance', async t => {
+  const f = await fixture(t);
+  assert.equal(await f.runtime.contextBudget('kaka'), undefined);
+  f.runtime.ctx.llm = { prepareCall: async () => ({ inputModalities: ['text'] }) };
+  assert.equal(await f.runtime.contextBudget('kaka'), undefined);
+  f.runtime.ctx.llm.resolveModelInfo = async (provider, model) => {
+    assert.equal(provider, 'fictional'); assert.equal(model, 'fixture');
+    return { context: { contextWindow: 16384 }, defaultMaxTokens: 2048 };
+  };
+  assert.equal(await f.runtime.contextBudget('kaka'), Math.floor((16384 - 2048) * 0.4));
+});
+
 function publicStickerFixture(f, { checksum = true, status = 200, imageData = png(), extension = 'png' } = {}) {
   const packId = 'fictional-waves', archiveUrl = 'https://stickers.example.org/waves.zip', imageUrl = 'https://stickers.example.org/wave.' + extension;
   const archive = imageZip(['daily/Fictional-wave.png', 'happy/Fictional-cheer.png']);

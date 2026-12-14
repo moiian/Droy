@@ -243,9 +243,9 @@ export class CompanionRuntime {
     if(this.instanceStarts.has(id))return this.instanceStarts.get(id);
     const state=this.state(id),cancelRevision=state.chatCancelRevision;
     const starting=(async()=>{
-      await this.store.getProfile(id);
+      const profile=await this.store.getProfile(id);
       const saved=await this.store.getState(id);
-      this.contextTrace.emit('restore', (await this.store.getProfile(id)).chatSessionId??id,{pending:saved.pendingMessageIds?.length??0,recovery:!!saved.chatNeedsReset||!!saved.replyDraft});
+      this.contextTrace?.emit('restore',profile.chatSessionId??id,{pending:saved.pendingMessageIds?.length??0,recovery:!!saved.chatNeedsReset||!!saved.replyDraft});
       if(state.chatCancelRevision!==cancelRevision||state.stopPending)return;
       const recoveringWait=saved.waitingUntil&&saved.pendingIntent?.kind==='wait'&&!saved.replyDraft;
       if((saved.chatNeedsReset&&!recoveringWait)||saved.replyDraft)await this.store.updateProfile(id,{chatSessionId:null});
@@ -356,7 +356,7 @@ export class CompanionRuntime {
     return {...profile,model:structuredClone(model)};
   }
   async contextBudget(id,signal) {
-    if(typeof this.ctx.llm.resolveModelInfo!=='function')return undefined;
+    if(typeof this.ctx.llm?.resolveModelInfo!=='function')return undefined;
     const profile=await this.profileForUse(id,{requireModel:false}),model=profile.model;
     if(!model)return undefined;
     const info=await this.ctx.llm.resolveModelInfo(model.provider,model.model,signal);
@@ -757,7 +757,7 @@ export class CompanionRuntime {
     const route=await this.profileForUse(id),preparedCall=await this.prepareCompanionCall(route.model,combined,'replyer');
     const visual=options.enableVisualMessage!==false&&(preparedCall.inputModalities
       ?preparedCall.inputModalities.includes('image'):options.enableVisualMessage===true);
-    const selectedImages=replyImageIds(context.messages,{targetId:replyTo,inFlightIds:state.inFlightIds,window:preparedCall.context?.contextWindow,cap:preparedCall.config.maxTokens});
+    const selectedImages=visual?replyImageIds(context.messages,{targetId:replyTo,inFlightIds:state.inFlightIds,window:preparedCall.context?.contextWindow,cap:preparedCall.config.maxTokens}):null;
     if(visual)for(const item of context.messages)for(const attachment of item.attachments??[]) {
       if(attachment.mediaType?.startsWith('image/')&&(!selectedImages||selectedImages.has(attachment.id))) {
         const verified=await readSharedAttachment({ctx:this.ctx,store:this.store,companionId:id,

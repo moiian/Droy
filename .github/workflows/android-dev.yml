@@ -16,7 +16,7 @@ jobs:
   context-preflight:
     if: github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,8 +26,25 @@ jobs:
           node-version: '22'
       - name: Install locked DSH dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
-      - name: Context and companion regression
-        run: node --test runtime/mobile/tests/profile-parity.test.mjs runtime/mobile/tests/planner-snapshots.test.mjs runtime/mobile/tests/companion-runtime.test.mjs runtime/mobile/tests/planner-wire.test.mjs runtime/mobile/tests/companion-learning.test.mjs runtime/mobile/tests/companion-maibot-prompts.test.mjs runtime/mobile/tests/companion-maibot-learning.test.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python host tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/tests -p 'test_*.py'
+      - name: Prepare locked DSH and smoke tests
+        run: |
+          node tools/prepare_dsh.mjs
+          node --expose-internals runtime/mobile/tests/profile-smoke.mjs
+          node --expose-internals runtime/mobile/tests/profile-memory-active-smoke.mjs
+      - name: Full mobile host tests
+        run: node --expose-internals --test runtime/mobile/tests/*.test.mjs
+      - name: Other independent host tests
+        run: |
+          node --test runtime/media-input/tests/*.test.mjs
+          node --test runtime/voice/tests/*.test.mjs
+          node --test runtime/execution/tests/*.test.mjs
+          node --test runtime/memory/tests/*.test.mjs
+          node --test runtime/privacy/tests/*.test.mjs
   build:
     needs: context-preflight
     if: github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability' && !contains(github.event.head_commit.message, '[context-probe]')
