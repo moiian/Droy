@@ -2,7 +2,7 @@ import { isAgentLoopRequest, CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/d
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction';
 import { retirePlannerSnapshots, retireFailedPlannerInputs } from './planner-snapshots.mjs';
 
-import {createContextTrace,smallWindow,requestStats,hardPressure,pressureThreshold} from './context-budget.mjs';
+import {createContextTrace,smallWindow,requestStats,hardPressure,pressureThreshold,summaryReasoningEffort,compactionErrorCode} from './context-budget.mjs';
 export * from './context-budget.mjs';
 const failure=code=>({type:'finish',reason:{kind:'error',failure:{code,message:code}}});
 // The native backend lives in an isolated, retained preset generation. Do
@@ -93,6 +93,15 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
     const agent=getAgent(request.sessionId);
     const planner=agent&&isAgentLoopRequest(request),summary=agent&&request.purpose==='compaction';
     if(!planner&&!summary){yield* next();return;}
+    // Pinned native summarizer uses a standalone mutable request. The LLM
+    // seam resolves controls after the waterfall. Do not change a prepared
+    // or frozen Planner request, and do not invent undeclared capabilities.
+    if(summary&&Object.isExtensible(request)&&typeof ctx.llm.resolveModelInfo==='function'){
+      try {
+        const effort=summaryReasoningEffort(await ctx.llm.resolveModelInfo(request.provider,request.model,request.signal));
+        if(effort)request.reasoningEffort=effort;
+      } catch {request.signal?.throwIfAborted();}
+    }
     const route=agent.session.requestContext?.(),window=route?.provider===request.provider&&route?.model===request.model
       ?route.contextWindow:undefined;
     const step=planner?currentStep(agent):steps.get(agent),meter=planner?measurement(agent):undefined;
@@ -169,7 +178,7 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
           try {
             const range=priorTurnCompactionRange(agent.session,step.turn);
             if(range)await engine.compactRegion(range.start,range.end,agent,payload.signal);
-          }catch(cause){error=cause?.code??'unknown';}
+          }catch(cause){error=compactionErrorCode(cause);}
         }
         const after=measurement(agent)?.totalTokens,nativeProgress=progress();
         let sharedProgress=false,sharedError;

@@ -88,7 +88,7 @@ test('standard and creator preserve tool contracts while replacing the default c
       const get=plugins=>plugins.find(item=>item.id==='compaction').config.find(item=>item.name==='@deepseek-ai/dsh-compaction-basic');
       const source=get(row.config.plugins), adapted=get(actual.config.plugins);
       if(Object.keys(source.config??{}).length===0){
-        assert.deepEqual(adapted.config,{headroomTokens:4096,maxTokens:1024});
+        assert.deepEqual(adapted.config,{headroomTokens:4096,maxTokens:2048});
         if(source.config===undefined)delete adapted.config;else adapted.config=source.config;
       }
     }
@@ -117,13 +117,13 @@ test('standard uses a small-window budget and preserves explicit upstream polici
   assert.ok(compactions(upstream).length>0);
   const native=structuredClone(upstream);
   const standardDefault=native.find(row=>row.id==='preset-standard').config.plugins.find(row=>row.id==='compaction').config.find(row=>row.name==='@deepseek-ai/dsh-compaction-basic');
-  if(Object.keys(standardDefault.config??{}).length===0)standardDefault.config={headroomTokens:4096,maxTokens:1024};
+  if(Object.keys(standardDefault.config??{}).length===0)standardDefault.config={headroomTokens:4096,maxTokens:2048};
   assert.deepEqual(compactions(mobile),compactions(native),'only the unconfigured standard budget changes');
-  assert.deepEqual(standardDefault.config,{headroomTokens:4096,maxTokens:1024});
+  assert.deepEqual(standardDefault.config,{headroomTokens:4096,maxTokens:2048});
   for(const window of [16384,32768]){
     const threshold=Math.min(Math.floor(window*0.8),window-2048-standardDefault.config.headroomTokens);
     assert.equal(threshold,window===16384?10240:26214);
-    assert.ok(threshold>0 && standardDefault.config.maxTokens===1024);
+    assert.ok(threshold>0 && standardDefault.config.maxTokens===2048);
   }
   const custom=structuredClone(upstream);
   const standard=custom.find(row=>row.id==='preset-standard');

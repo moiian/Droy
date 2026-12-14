@@ -1,4 +1,4 @@
-import { createContextTrace, installPlannerAdmission, historyBudget, smallWindowControls, requestStats, hardPressure, chatReplyReceipt, replyImageIds ,textEstimate} from './context-pressure.mjs';
+import { createContextTrace, installPlannerAdmission, historyBudget, smallWindowControls, requestStats, hardPressure, chatReplyReceipt, replyImageIds ,textEstimate,plannerContextText,compactionErrorCode,replyVisualCapability} from './context-pressure.mjs';
 import { companionReplyText } from './reply-text.mjs';
 import { inputBatchDelay } from './input-timing.mjs';
 import { buildProactiveContext,proactiveDecisionPrompt,parseProactiveDecision,proactiveNextCheckAt } from './proactive-policy.mjs';
@@ -210,7 +210,7 @@ export class CompanionRuntime {
       if(this.contextTrace.enabled()&&['compaction/start','compaction/end'].includes(event.type)) {
         const agent=this.restrictedAgents.get(session.id);
         this.contextTrace.emit(event.type,session.id,{nativeEstimate:agent?.ctx.get('tokenMeter')?.measure(session).totalTokens,
-          ...(event.data.error?{error:event.data.error.code??'unknown'}:{})});
+          ...(event.data.error?{error:compactionErrorCode(event.data.error)}:{})});
       }
       if(event.type!=='turn/end')return;
       this.finishTurn(this.owners.get(session.id),event).catch(error=>this.report(this.owners.get(session.id).companionId,error));
@@ -362,8 +362,8 @@ export class CompanionRuntime {
     const info=await this.ctx.llm.resolveModelInfo(model.provider,model.model,signal);
     return historyBudget(info?.context?.contextWindow,model.maxTokens??info?.defaultMaxTokens??2048);
   }
-  prepareCompanionCall(model,signal,kind) {
-    return this.ctx.llm.prepareCall(model,signal,(controls,info)=>smallWindowControls(controls,info,kind));
+  prepareCompanionCall(model,signal,kind,summaryAttempt=0) {
+    return this.ctx.llm.prepareCall(model,signal,(controls,info)=>smallWindowControls(controls,info,kind,summaryAttempt));
   }
   async context(id,owner,signal=this.lifetime.signal,historyLimit) {
     const profile = await this.store.getProfile(id),budget=await this.contextBudget(id,signal);
@@ -401,14 +401,14 @@ export class CompanionRuntime {
     }
     return result;
   }
-  async generate(profile,system,input,{signal,onDelta,messages,preparedCall,onTruncated,kind='unknown',sessionId=profile.chatSessionId ?? 'companion:'+profile.id} = {}) {
+  async generate(profile,system,input,{signal,onDelta,messages,preparedCall,onTruncated,kind='unknown',summaryAttempt=0,traceMeta,sessionId=profile.chatSessionId ?? 'companion:'+profile.id} = {}) {
     signal=signal?AbortSignal.any([signal,this.lifetime.signal]):this.lifetime.signal;
     signal.throwIfAborted();
     const model=preparedCall?.config??(await this.profileForUse(profile.id)).model;
     signal.throwIfAborted();
     // Resolve once per model request. Later global/profile edits apply to the
     // next request, while this prepared stream keeps its selected route.
-    const prepared = preparedCall ?? await this.prepareCompanionCall(model,signal,kind);
+    const prepared = preparedCall ?? await this.prepareCompanionCall(model,signal,kind,summaryAttempt);
     const history=messages?.map(item=>item.role==='assistant'
       ?createAssistantMessage({content:item.content,source:{provider:model.provider,model:model.model}})
       :createUserMessage({content:item.content,source:{kind:'user'}}));
@@ -416,7 +416,7 @@ export class CompanionRuntime {
     const request={...prepared.config,system,messages:history??[message(typeof input==='string'?input:JSON.stringify(input))],sessionId,signal};
     const window=prepared.context?.contextWindow;
     const stats=requestStats(request,this.ctx.llm.imageRequestPricing?.(request.provider,request.model)),trace=this.contextTrace;
-    const stream=trace.stream(kind,request,{...stats,window},async function*(){
+    const stream=trace.stream(kind,request,{...stats,window,...traceMeta},async function*(){
       if(hardPressure(window,request.maxTokens,stats.estimatedInput)){
         yield {type:'finish',reason:{kind:'error',failure:{code:'CONTEXT_WINDOW_EXCEEDED',message:'Context admission exceeded'}}};return;
       }
@@ -500,7 +500,7 @@ export class CompanionRuntime {
       const availableTools=[...COMPANION_TOOLS].filter(name=>owner.kind!=='work'||!CHAT_ONLY_TOOLS.has(name));
       assembly.sections.push({name:'droy:companion-planner',text:buildPlannerPrompt({profile,locale,kind:owner.kind,
         options:this.options.maibot,availableTools}),interpolate:false});
-      sharedText=JSON.stringify(await this.context(owner.companionId,owner,context.signal));
+      sharedText=plannerContextText(await this.context(owner.companionId,owner,context.signal));
       assembly.contexts = assembly.contexts.filter(item=>item.name !== 'droy:current-companion'&&item.name!==sharedName);
       assembly.contexts.push({name:sharedName,text:sharedText,interpolate:false});
       const descriptions={companion_reply:'replyDescription',companion_wait:'waitDescription',companion_quiet:'stopDescription',
@@ -519,7 +519,7 @@ export class CompanionRuntime {
       const previousSources=this.contextSources.get(owner.sessionId);
       let accepted=false;
       try{
-        const rebuilt=JSON.stringify(await this.context(id,owner,signal,maxContextTokens));
+        const rebuilt=plannerContextText(await this.context(id,owner,signal,maxContextTokens));
         signal?.throwIfAborted();
         if(inputRevision!==this.state(id).revision||textEstimate(rebuilt)>=textEstimate(sharedText)-64)return false;
         sharedText=rebuilt;accepted=true;return true;
@@ -783,21 +783,22 @@ export class CompanionRuntime {
     const expressions=await selectExpressions({context,args,locale,generate,signal:combined,
       random:options.random,options:options.expression,profile});
     const route=await this.profileForUse(id),preparedCall=await this.prepareCompanionCall(route.model,combined,'replyer');
-    const visual=options.enableVisualMessage!==false&&(preparedCall.inputModalities
-      ?preparedCall.inputModalities.includes('image'):options.enableVisualMessage===true);
+    const visualCapability=replyVisualCapability(options,preparedCall),visual=['image','explicit'].includes(visualCapability);
+    const requestedImages=context.messages.flatMap(item=>item.attachments??[]).filter(attachment=>attachment.mediaType?.startsWith('image/')).length;
+    let verifiedImages=0;
     const selectedImages=visual?replyImageIds(context.messages,{targetId:replyTo,inFlightIds:state.inFlightIds,window:preparedCall.context?.contextWindow,cap:preparedCall.config.maxTokens}):null;
     if(visual)for(const item of context.messages)for(const attachment of item.attachments??[]) {
       if(attachment.mediaType?.startsWith('image/')&&(!selectedImages||selectedImages.has(attachment.id))) {
         const verified=await readSharedAttachment({ctx:this.ctx,store:this.store,companionId:id,
           attachmentId:attachment.id,signal:combined,locale});
-        if(verified.kind==='image')attachment.ref=verified.attachment;
+        if(verified.kind==='image'){attachment.ref=verified.attachment;verifiedImages++;}
       }
     }
     const request=buildReplyerRequest({profile,locale,context,args,expressions:expressions.prompt,kind:owner.kind,
       options:{...options,enableVisualMessage:visual,stickerCatalog:this.catalog()}});
     let truncated=false;
     let text=companionReplyText(await this.generate(profile,request.system,null,{messages:request.messages.map(item=>({...item,
-      content:typeof item.content==='string'?[{type:'text',text:item.content}]:item.content})),signal:combined,sessionId:owner.sessionId,preparedCall,kind:'replyer',
+      content:typeof item.content==='string'?[{type:'text',text:item.content}]:item.content})),signal:combined,sessionId:owner.sessionId,preparedCall,kind:'replyer',traceMeta:{visualCapability,requestedImages,verifiedImages},
       onTruncated:owner.kind==='chat'?()=>{truncated=true;}:undefined}));
     if(truncated)text=text.trimEnd()+(locale==='en'?'\n\n[Output limit reached. You can ask me to continue.]':'\n\n（本次回复已达到输出上限，可让我继续。）');
     combined.throwIfAborted();

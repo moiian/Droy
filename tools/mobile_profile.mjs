@@ -107,7 +107,7 @@ export function mobileProfilePatches(upstream) {
         ?.find(row => row.name === '@deepseek-ai/dsh-compaction-basic');
       if (!compact) throw new Error('DSH standard compaction target missing');
       if (Object.keys(compact.config ?? {}).length === 0)
-        compact.config = { headroomTokens: 4096, maxTokens: 1024 };
+        compact.config = { headroomTokens: 4096, maxTokens: 2048 };
     }
     adaptHostPlugins(updated.plugins);
     patches.push({ id: preset.id, config: updated });

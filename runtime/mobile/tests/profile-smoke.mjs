@@ -105,7 +105,7 @@ try {
     assert.equal(compaction.config.retainTokens,undefined);
     // Standard uses the mobile budget; creator mode retains upstream defaults.
     assert.equal(compaction.config.headroomTokens,agentPreset==='standard'?4096:65536);
-    assert.equal(compaction.config.maxTokens,agentPreset==='standard'?1024:65536);
+    assert.equal(compaction.config.maxTokens,agentPreset==='standard'?2048:65536);
     assert.equal(compaction.config.compactionRetries,1);
     assert.equal(compaction.config.maxOverflowRetries,1);
     assert.deepEqual(compaction.config.modelPolicies,[],`${agentPreset}: native defaults without Droy route policies`);
@@ -188,7 +188,7 @@ try {
  console.log('COMPANION_SMOKE_STAGE same-engine');
  assert.equal(companionEngine.config.auto,true);
  assert.equal(companionEngine.config.headroomTokens,4096);
- assert.equal(companionEngine.config.maxTokens,1024);
+ assert.equal(companionEngine.config.maxTokens,2048);
  console.log('PASS: packaged companion resolves native Standard compactor');
  const locale=ctx.settings.describe().find(item=>item.ns==='locale');assert.ok(locale,'locale settings must exist');
  assert.match(JSON.stringify(locale),/"preference":"zh"/);

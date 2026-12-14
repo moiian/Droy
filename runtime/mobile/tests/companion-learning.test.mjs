@@ -807,3 +807,30 @@ test('pressure summary before count threshold preserves raw history and recent l
   assert.equal((await f.store.getMessage('kaka','long-0')).text,'合成历史内容'.repeat(200));
   assert.equal(result.messages.at(-1).id,'long-7');
 });
+
+test('summary retry shrinks the actual prefix and commits only the valid source cursor',async t=>{
+  const f=await fixture(t,{options:{maxBatches:1}});
+  for(let i=0;i<8;i++)await f.append('retry-summary-'+i,'Synthetic historical source '+i+' '+ 'long fictional background '.repeat(80));
+  const calls=[];
+  f.learning.generate=async(_profile,_system,input,options)=>{
+    calls.push({messages:input.messages,attempt:options.summaryAttempt});
+    if(calls.length===1)throw Object.assign(new Error('truncated'),{code:'COMPANION_MODEL_MAX_TOKENS'});
+    return JSON.stringify({topics:[{text:'Synthetic retained context',sourceIds:[input.messages[0].id]}],background:[],progress:[],pending:[],agreements:[]});
+  };
+  await f.learning.maintain('kaka',{learn:false,maxContextTokens:4000});
+  assert.equal(calls.length,2);assert.equal(calls[1].attempt,1);
+  assert.ok(calls[1].messages.length<calls[0].messages.length);
+  const state=await f.store.getState('kaka');
+  assert.equal(state.summaryThrough,calls[1].messages.at(-1).id);
+  assert.equal((await f.store.listMessages('kaka',{after:'seq:0'})).messages.length,8);
+});
+test('repeated truncated or non-shrinking summary never advances history and has a bounded cooldown',async t=>{
+  const f=await fixture(t);
+  for(let i=0;i<6;i++)await f.append('failed-summary-'+i,'Synthetic source '+i+' '+ 'history '.repeat(80));
+  let calls=0;
+  f.learning.generate=async()=>{calls++;throw Object.assign(new Error('truncated'),{code:'COMPANION_MODEL_MAX_TOKENS'});};
+  await assert.rejects(f.learning.maintain('kaka',{learn:false}),code('COMPANION_MODEL_MAX_TOKENS'));
+  await assert.rejects(f.learning.maintain('kaka',{learn:false}),code('COMPANION_SUMMARY_RETRY_LATER'));
+  assert.equal(calls,2);assert.equal((await f.store.getState('kaka')).summaryCursor,undefined);
+  assert.equal((await f.store.listMessages('kaka',{after:'seq:0'})).messages.length,6);
+});
