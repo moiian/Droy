@@ -84,6 +84,14 @@ test('standard and creator preserve tool contracts while replacing the default c
   for(const row of upstream.filter(row=>isPreset(row)&&['standard','cordis'].includes(row.config.id))){
     const actual=structuredClone(byId.get(row.id));
     undoAndroidAdaptation(actual.config.plugins,row.config.plugins);
+    if(row.config.id==='standard'){
+      const get=plugins=>plugins.find(item=>item.id==='compaction').config.find(item=>item.name==='@deepseek-ai/dsh-compaction-basic');
+      const source=get(row.config.plugins), adapted=get(actual.config.plugins);
+      if(Object.keys(source.config??{}).length===0){
+        assert.deepEqual(adapted.config,{headroomTokens:4096,maxTokens:1024});
+        if(source.config===undefined)delete adapted.config;else adapted.config=source.config;
+      }
+    }
     assert.deepEqual(actual,row,`${row.id} must not be reduced`);
   }
   for(const prohibition of ['不执行 shell','不安装插件','计算仅用'])assert.ok(!persona.includes(prohibition));
@@ -100,14 +108,23 @@ test('head/tail pruning is disabled throughout every selected preset and rejecte
   assert.equal(generated.find(row=>row.id==='future-pruner-group').config[0].disabled,true);
 });
 
-test('mobile inherits native compaction defaults and preserves configured upstream policies unchanged',()=>{
+test('standard uses a small-window budget and preserves explicit upstream policies unchanged',()=>{
   const compactions=rows=>rows.flatMap(row=>[
     ...(row.name==='@deepseek-ai/dsh-compaction-basic'?[row]:[]),
     ...(row.group?compactions(row.config):[]),
     ...(isPreset(row)?compactions(row.config.plugins):[]),
   ]);
   assert.ok(compactions(upstream).length>0);
-  assert.deepEqual(compactions(mobile),compactions(upstream),'no Droy compaction overrides at root, group or preset level');
+  const native=structuredClone(upstream);
+  const standardDefault=native.find(row=>row.id==='preset-standard').config.plugins.find(row=>row.id==='compaction').config.find(row=>row.name==='@deepseek-ai/dsh-compaction-basic');
+  if(Object.keys(standardDefault.config??{}).length===0)standardDefault.config={headroomTokens:4096,maxTokens:1024};
+  assert.deepEqual(compactions(mobile),compactions(native),'only the unconfigured standard budget changes');
+  assert.deepEqual(standardDefault.config,{headroomTokens:4096,maxTokens:1024});
+  for(const window of [16384,32768]){
+    const threshold=window-2048-standardDefault.config.headroomTokens;
+    assert.equal(threshold,window===16384?10240:26624);
+    assert.ok(threshold>0 && standardDefault.config.maxTokens===1024);
+  }
   const custom=structuredClone(upstream);
   const standard=custom.find(row=>row.id==='preset-standard');
   const compaction=standard.config.plugins.find(row=>row.id==='compaction').config.find(row=>row.name==='@deepseek-ai/dsh-compaction-basic');

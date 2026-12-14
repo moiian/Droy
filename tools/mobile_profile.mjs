@@ -100,6 +100,15 @@ export function mobileProfilePatches(upstream) {
     } else if (identity === 'You are a helpful software engineer assistant.') {
       personas[0].config.prefix = '';
     }
+    // The stock 65536-token reserve cannot admit a 16K or 32K model.
+    // Leave explicit upstream policies and the creator preset unchanged.
+    if (updated.id === 'standard') {
+      const compact = updated.plugins.find(row => row.id === 'compaction')?.config
+        ?.find(row => row.name === '@deepseek-ai/dsh-compaction-basic');
+      if (!compact) throw new Error('DSH standard compaction target missing');
+      if (Object.keys(compact.config ?? {}).length === 0)
+        compact.config = { headroomTokens: 4096, maxTokens: 1024 };
+    }
     adaptHostPlugins(updated.plugins);
     patches.push({ id: preset.id, config: updated });
   }
