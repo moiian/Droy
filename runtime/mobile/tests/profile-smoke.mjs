@@ -163,7 +163,7 @@ try {
  // Check the real CompanionRuntime's injection scope against the retained
  // Standard preset, using its own creation/decorating path.
  const companions=ctx.get('droyCompanions'),companionId=initialCompanions[0].id;
- await companions.store.updateProfile(companionId,{model:{provider:'fixture',model:'fixture',maxTokens:2048},settings:{memoryEnabled:false,proactiveEnabled:false}});
+ await companions.store.updateProfile(companionId,{model:{provider:'fixture',model:'fixture'},settings:{memoryEnabled:false,proactiveEnabled:false}});
  const companionAgent=await companions.agent(companionId);
  const {resolvePlannerCompactor}=await import(new URL('../../generated/dsh/mobile/companions/context-pressure.mjs',import.meta.url));
  const companionEngine=resolvePlannerCompactor(companions.ctx,companionAgent);
