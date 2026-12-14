@@ -69,8 +69,15 @@ internal fun CompanionEditorScaffold(title: String, dirty: Boolean, enabled: Boo
 fun CompanionModelSelection(models: List<NativeModel>, selected: NativeModel?, defaultModel: NativeModel?, enabled: Boolean,
     onSelect: (NativeModel?) -> Unit, modifier: Modifier = Modifier, showTitle: Boolean = false) {
     var query by rememberSaveable { mutableStateOf("") }
+    var choosing by remember { mutableStateOf<NativeModel?>(null) }
+    choosing?.let { route ->
+        io.droyagent.app.nativeui.ui.WorkbenchReasoningSheet(route, { choosing = null }) { effort ->
+            choosing = null
+            onSelect(route.copy(reasoningEffort = effort))
+        }
+    }
     val rows = remember(models, selected, query) {
-        (listOfNotNull(selected) + models).distinctBy { it.provider to it.id }
+        (models + listOfNotNull(selected)).distinctBy { it.provider to it.id }
             .filter { query.isBlank() || listOf(it.name, it.id, it.provider, it.providerName).any { label -> label.contains(query, true) } }
             .sortedWith(compareByDescending<NativeModel> { it.provider == selected?.provider && it.id == selected?.id }
                 .thenBy { it.providerName }.thenBy { it.name })
@@ -90,7 +97,11 @@ fun CompanionModelSelection(models: List<NativeModel>, selected: NativeModel?, d
                 items(group.size, key = { "${group[it].provider}:${group[it].id}" }) { index ->
                     val model = group[index]
                     CompanionModelRow(model.name, model.id.takeIf { it != model.name }, selected?.provider == model.provider && selected?.id == model.id,
-                        enabled, index, group.size, "native-companion-model-option:${model.provider}:${model.id}") { onSelect(model) }
+                        enabled, index, group.size, "native-companion-model-option:${model.provider}:${model.id}") {
+                        val previous = selected?.takeIf { it.provider == model.provider && it.id == model.id }
+                        val route = model.copy(reasoningEffort = previous?.reasoningEffort?.takeIf { it in model.reasoningEfforts })
+                        if (route.reasoningEfforts.isEmpty()) onSelect(route) else choosing = route
+                    }
                 }
             }
             if (rows.isEmpty()) item("empty") { Text(stringResource(R.string.native_companion_no_models), Modifier.padding(vertical = 16.dp)) }

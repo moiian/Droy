@@ -1858,31 +1858,118 @@ test('actual OpenAI-compatible adapter sends verified Replyer pixels and summary
   t.after(()=>{if(previous===undefined)delete process.env.DROY_SYNTHETIC_PI_KEY;else process.env.DROY_SYNTHETIC_PI_KEY=previous;});
   const f=await fixture(t,{withAttachments:true,llmSetup:async ctx=>{
     const {default:Llm}=await import('@deepseek-ai/dsh-llm');
-    const PiAi=await import('@deepseek-ai/dsh-llm-pi-ai');
+    const PiAi=await import('../../generated/dsh/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js');
     await ctx.plugin(Llm);
     await ctx.plugin(PiAi,{providers:{'fixture-a':{
       apiKeyEnv:'DROY_SYNTHETIC_PI_KEY',api:'openai-completions',baseURL:'http://127.0.0.1:'+server.address().port+'/v1',
-      models:[{id:'model-a',contextWindow:16384,maxTokens:2048,input:['text','image'],reasoningEfforts:{off:'none',high:'high'}},
+      models:[{id:'model-a',contextWindow:16384,maxTokens:2048,input:['text','image'],droyVision:'basalt-daily',reasoningEfforts:{low:'low',xhigh:'xhigh'}},
         {id:'model-text',contextWindow:16384,maxTokens:2048,input:['text']}]
     }}});
   }});
   await f.store.updateProfile('kaka',{settings:{memoryEnabled:false,proactiveEnabled:false}});
-  const png=encodePng({width:2,height:2,channels:4,pixels:Buffer.alloc(16,150)});
+  const png=encodePng({width:1536,height:1024,channels:4,pixels:Buffer.alloc(1536*1024*4,150)});
   const ref=await f.ctx.attachments.saveImage({data:png,mediaType:'image/png',name:'fixture-vision.png'});
   await f.store.putUpload('kaka',{id:'wire-upload',name:ref.name,mediaType:'image/png',bytes:ref.bytes,ref,url:'/droy/companions/kaka/attachments/wire-upload'});
   await f.store.appendMessage('kaka',{id:'wire-source',role:'user',type:'image',text:'Describe this synthetic image.',attachments:[{id:'wire-upload',name:ref.name,mediaType:'image/png',bytes:ref.bytes}]});
+  const pricing=f.ctx.llm.imageRequestPricing('fixture-a','model-a');
+  assert.equal(pricing.priceImages([{attachment:ref}])[0].visualTokens,672);
+  assert.equal(f.ctx.llm.imageRequestPricing('fixture-a','model-text'),undefined);
+  await f.store.updateProfile('kaka',{model:{...modelA,reasoningEffort:'xhigh'}});
   const agent=await f.runtime.agent('kaka'),owner=await f.store.sessionOwner(agent.id);
   await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Describe the image.'});
   const imageParts=body=>body.messages.flatMap(m=>Array.isArray(m.content)?m.content:[]).filter(b=>b.type==='image_url');
   assert.equal(imageParts(requests.at(-1)).length,1);
   assert.match(imageParts(requests.at(-1))[0].image_url.url,/^data:image\/png;base64,/);
+  const wire=Buffer.from(imageParts(requests.at(-1))[0].image_url.url.split(',')[1],'base64');
+  assert.deepEqual([wire.readUInt32BE(16),wire.readUInt32BE(20)],[1024,682]);
+  assert.equal(requests.at(-1).reasoning_effort,'xhigh');
   const profile=await f.runtime.profileForUse('kaka');
+  const content=[{type:'text',text:'Synthetic comparison.'},{type:'image',attachment:ref}];
+  for(const color of [60,90]){
+    const data=encodePng({width:1536,height:1024,channels:4,pixels:Buffer.alloc(1536*1024*4,color)});
+    const attachment=await f.ctx.attachments.saveImage({data,mediaType:'image/png',name:'fixture-'+color+'.png'});
+    content.push({type:'image',attachment});
+  }
+  const compare=()=>f.runtime.generate(profile,'Synthetic comparison.',null,{kind:'replyer',messages:[{role:'user',content}]});
+  await compare();
+  assert.equal(imageParts(requests.at(-1)).length,3);
+  const count=requests.length;
+  content[0].text='超'.repeat(13000);
+  await assert.rejects(compare(),code('COMPANION_CONTEXT_WINDOW_EXCEEDED'));
+  assert.equal(requests.length,count);
+  await f.ctx.systemPrompt.assemble({agent,scope:agent});
+  const config=await agent.ctx.waterfall('agent/request',{},()=>Promise.resolve(agent.options));
+  const dispatch=async purpose=>{
+    const {createUserMessage}=await import('@deepseek-ai/dsh-llm');
+    const request={...config,sessionId:agent.id,purpose,system:'Fixture',messages:[createUserMessage({source:{kind:'user'},content:[{type:'text',text:'Fixture'}]})]};
+    for await(const chunk of f.ctx.llm.stream(request))if(chunk.type==='finish')assert.equal(chunk.reason.kind,'stop');
+  };
+  await dispatch(undefined);
+  assert.equal(requests.at(-1).reasoning_effort,'xhigh');
+  await dispatch('compaction');
+  assert.equal(requests.at(-1).reasoning_effort,'low');
+  await f.runtime.generate(profile,'Synthetic selector','fixture',{kind:'expression-selection'});
+  assert.equal(requests.at(-1).reasoning_effort,undefined);
   await f.runtime.generate(profile,'Synthetic summary instruction',{messages:[]},{kind:'conversation-summary'});
   const summary=requests.at(-1);
   assert.equal(summary.max_completion_tokens??summary.max_tokens,3072);
-  assert.equal(summary.reasoning_effort,'none');
-  await f.store.updateProfile('kaka',{model:{provider:'fixture-a',model:'model-text'}});
+  assert.equal(summary.reasoning_effort,'low');
+  await f.store.updateProfile('kaka',{model:modelA});
+  await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Default.'});
+  assert.equal(requests.at(-1).reasoning_effort,undefined);
+  await f.store.updateProfile('kaka',{model:{provider:'fixture-a',model:'model-text',reasoningEffort:'xhigh'}});
   await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Respond on text-only route.'});
   assert.equal(imageParts(requests.at(-1)).length,0);
   assert.equal((await f.store.getMessage('kaka','wire-source')).attachments[0].ref,undefined);
+});
+
+test('late overflow after a durable reply is internal, but a later failure remains retryable',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'answered',text:'First synthetic question'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  const overflow={data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}};
+  await f.runtime.reply(owner,{intent:'Answer'});
+  await f.runtime.reply(owner,{intent:'Independent additional answer'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,overflow);
+  assert.equal(f.runtime.state(id).phase,'idle');
+  assert.equal(f.runtime.state(id).error,undefined);
+  assert.equal((await f.store.getMessage(id,'answered')).status,'sent');
+  assert.equal((await f.store.listMessages(id)).messages.filter(m=>m.role==='assistant').length,2);
+  await f.runtime.submit(id,{clientId:'uncovered',text:'New synthetic question'});
+  await f.runtime.flush(id);
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,overflow);
+  assert.equal(f.runtime.state(id).phase,'error');
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['uncovered']);
+});
+
+test('new input during partial delivery preserves stable parts and dispatches only uncovered input',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'old-input',text:'First synthetic question'});
+  await f.runtime.flush(id);
+  const draft=await prepareReply({store:f.store,companionId:id,sourceMessageIds:['old-input'],parts:['First part','Second part']});
+  const controller=new AbortController(),stop=f.runtime.subscribe(e=>{if(e.kind==='message')controller.abort();});
+  await assert.rejects(f.runtime.publish(id,draft,controller.signal));stop();
+  await f.runtime.submit(id,{clientId:'new-input',text:'Another question'});
+  assert.equal((await f.store.getState(id)).replyDraft.id,draft.id);
+  await f.runtime.retry(id);
+  assert.deepEqual((await f.store.listMessages(id)).messages.filter(m=>m.role==='assistant').map(m=>m.id),draft.parts.map(p=>p.id));
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['new-input']);
+  assert.deepEqual((await f.store.getState(id)).pendingMessageIds,['new-input']);
+});
+
+test('startup failure leaves durable input and a quiescent chat for explicit retry',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'cold-input',text:'Cold start fixture'});
+  const open=f.runtime.agent;
+  f.runtime.agent=async()=>{throw Error('Synthetic startup failure');};
+  await assert.rejects(f.runtime.flush(id),/Synthetic startup failure/);
+  assert.equal(f.runtime.chatExecution(id).quiescent,true);
+  assert.deepEqual((await f.store.getState(id)).pendingMessageIds,['cold-input']);
+  f.runtime.agent=open;
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['cold-input']);
 });

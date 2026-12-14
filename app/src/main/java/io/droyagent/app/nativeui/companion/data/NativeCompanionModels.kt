@@ -11,6 +11,8 @@ data class NativeCompanionStatus(
     val chatExecution: NativeCompanionExecution? = null,
     val execution: NativeCompanionExecution? = null,
 ) {
+    val canRetryChat: Boolean get() = (chatExecution ?: execution)?.let { it.quiescent && !it.cancelRequested }
+        ?: !processing
     val processing: Boolean get() = (execution ?: chatExecution)?.let { !it.quiescent }
         ?: (phase in setOf("thinking", "typing", "waiting"))
 }

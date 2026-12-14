@@ -255,9 +255,10 @@ export class CompanionRuntime {
       await this.store.updateState(id,{pendingMessageIds:state.pending.map(item=>item.id)});
       if(state.chatCancelRevision!==cancelRevision||state.stopPending)return;
       const covered=new Set(saved.replyDraft?.sourceMessageIds??[]);
+      const partial=await this.hasPublishedPart(id,saved.replyDraft);
       if(recoveringWait) {
         state.phase='waiting';this.scheduleWait(id,saved);
-      } else if((saved.replyDraft?.sourceMessageIds?.length||saved.replyDraft?.proactive)&&state.pending.every(item=>covered.has(item.id))) {
+      } else if((saved.replyDraft?.sourceMessageIds?.length||saved.replyDraft?.proactive)&&(partial||state.pending.every(item=>covered.has(item.id)))) {
         state.chatRecoveryScheduled=true;
         state.timer=this.maintenance.recovery('chat:'+id,Date.now()+(this.options.debounceMs??0),()=>{state.chatRecoveryScheduled=false;return this.recoverReply(id).catch(error=>this.report(id,error));});
       } else {
@@ -449,6 +450,10 @@ export class CompanionRuntime {
     if (this.handles.has(key)) return (await this.handles.get(key)).agent;
     const opening = (async () => {
       await this.prepareWorkspace(id);profile=await this.profileForUse(id);
+      if(profile.model.reasoningEffort&&typeof this.ctx.llm.resolveModelInfo==='function'){
+        const info=await this.ctx.llm.resolveModelInfo(profile.model.provider,profile.model.model,this.lifetime.signal);
+        if(!info.reasoning?.efforts?.some(e=>e.id===profile.model.reasoningEffort))delete profile.model.reasoningEffort;
+      }
       const existing = kind === 'chat' ? profile.chatSessionId : this.owners.has(sessionId) ? sessionId : null;
       const owner = {companionId:id,kind,taskId:taskId ?? null,workspaceId:profile.workspaceId};
       const setup = async (_scope,agent) => {
@@ -655,7 +660,13 @@ export class CompanionRuntime {
     this.decorated.add(agent);this.restrictedAgents.set(agent.id,agent);
     agent.ctx.effect(()=>()=>{this.restrictedAgents.delete(agent.id);this.contextSources.delete(agent.id);this.turnMemories.delete(agent.id);this.turnProfiles.delete(agent.id);this.decorated.delete(agent);});
   }
+  async hasPublishedPart(id,draft) {
+    if(!draft?.sourceMessageIds?.length||draft.proactive)return false;
+    for(const part of draft.parts)if(await this.store.getMessage(id,part.id))return true;
+    return false;
+  }
   async submit(id,input) {
+    this.contextTrace.emit('receive',id,{ready:!this.closed});
     const finish=this.beginChat(id);
     try {
     if (this.closed) fail('COMPANION_CLOSED');
@@ -690,19 +701,23 @@ export class CompanionRuntime {
     if(state.stopPending)fail('COMPANION_CANCELLED');
     delete state.error;
     state.chatCancelRequested=false;state.chatWaitScheduled=false;state.chatRecoveryScheduled=false;
+    this.contextTrace.emit('enqueue',id,{pending:state.pending.length+1});
     state.revision++; state.pending.push(saved); state.replyAbort?.abort();
     clearTimeout(state.timer); clearTimeout(state.waitTimer);
     this.maintenance.cancelRecovery('chat:'+id);this.maintenance.cancelRecovery('wait:'+id);
     state.waitAbort?.abort('new_message');
     state.proactiveIntent=null;state.proactiveAbort?.abort('new_message');
-    await this.store.updateState(id,current=>({...(state.waitAbort?{}:{waitingUntil:null,pendingIntent:null}),replyDraft:null,
+    const draft=(await this.store.getState(id)).replyDraft;
+    const partial=await this.hasPublishedPart(id,draft);
+    await this.store.updateState(id,current=>({...(state.waitAbort?{}:{waitingUntil:null,pendingIntent:null}),
+      ...(partial&&current.replyDraft?.id===draft.id?{}:{replyDraft:null}),
       ...(saved.role==='user'?{lastUserAt:saved.createdAt??new Date().toISOString(),proactiveUnansweredCount:0}:{}),
       pendingMessageIds:[...new Set([...(current.pendingMessageIds??[]),saved.id])]}));
     state.phase='thinking'; this.emit(id);
     const now=Date.now();state.batchStartedAt??=now;
     const delay=inputBatchDelay({now,firstAt:state.batchStartedAt,count:state.pending.length,lastReplyAt:state.lastReplyAt,
       imageOnly:saved.type==='image'&&!saved.text?.trim(),overrideMs:this.options.debounceMs});
-    state.timer=setTimeout(()=>this.flush(id).catch(error=>this.report(id,error)),delay);
+    state.timer=setTimeout(()=>(partial?this.recoverReply(id):this.flush(id)).catch(error=>this.report(id,error)),delay);
     } finally {finish();}
   }
   async transcribeVoice(id,messageId,text) {
@@ -743,11 +758,17 @@ export class CompanionRuntime {
     this.state(id).dispatching=(this.state(id).dispatching??0)+1;
     try {
     this.state(id).batchStartedAt=null;clearTimeout(this.state(id).timer);
+    this.contextTrace.emit('flush',id,{pending:this.state(id).pending.length,chatQuiet:this.chatExecution(id).quiescent,globalQuiet:this.execution(id).quiescent});
     const state=this.state(id),pending=await this.activePending(id,state.pending.splice(0).map(item=>item.id));
     if(cancelRevision!==state.chatCancelRevision)return;
     if (!pending.length || this.closed) {if(!this.closed){state.phase='idle';this.emit(id,'status');}return;}
     let agent;
-    try {agent=await this.agent(id);}catch(error){if(cancelRevision===state.chatCancelRevision)state.pending.unshift(...pending);throw error;}
+    // Pending inputs are already durable. Do not leave an unscheduled
+    // in-memory batch blocking chat quiescence after startup fails.
+    try {agent=await this.agent(id);}catch(error){
+      if(cancelRevision===state.chatCancelRevision&&state.pending.length)state.pending.unshift(...pending);
+      throw error;
+    }
     if(this.closed||cancelRevision!==state.chatCancelRevision)return;
     const content=pending.filter(item=>item.role==='user').map(item=>({id:item.id,text:item.text,type:item.type,voice:item.voice,attachments:item.attachments,replyTo:item.replyTo,...stickerContext(item,this.locale(),this.catalog())}));
     const taskResults=pending.filter(item=>item.role==='assistant'&&item.type==='task').map(item=>({taskId:item.id,...item.task}));
@@ -759,6 +780,8 @@ export class CompanionRuntime {
     await this.store.updateState(id,{chatNeedsReset:true});
     if(this.closed||cancelRevision!==state.chatCancelRevision)return;
     state.turnAction=null;
+    state.receipt=null;
+    this.contextTrace.emit('dispatch',agent.id,{pending:pending.length});
     state.inFlightIds=[...new Set([...(state.inFlightIds??[]),...pending.map(item=>item.id)])];
     if (agent.status === 'running') agent.steer(input); else agent.followup(input);
     } finally {this.state(id).dispatching--;finish();}
@@ -998,7 +1021,15 @@ export class CompanionRuntime {
       }
       if(!result.messageIds.length&&draft.parts.some(part=>part.type==='sticker'))
         return {...result,suppressed:true,reason:'sticker_no_longer_available'};
-      if(result.newMessageIds?.length)this.state(id).lastReplyAt=Date.now();
+      if(result.newMessageIds?.length){
+        const state=this.state(id);
+        state.lastReplyAt=Date.now();
+        if(onCommitted){
+          state.receipt??={sources:new Set(),count:0};
+          state.receipt.count+=result.newMessageIds.length;
+          for(const source of draft.sourceMessageIds)state.receipt.sources.add(source);
+        }
+      }
       if(draft.proactive)this.state(id).proactiveIntent=null;
       // A slow notification bridge must not prolong the visible typing state
       // after the chat message itself has already been committed.
@@ -1132,14 +1163,32 @@ export class CompanionRuntime {
       return;
     }
     state.proactiveIntent=null;
-    if(event.data?.reason?.kind==='completed') {
+    const completed=event.data?.reason?.kind==='completed';
+    const receipt=state.receipt,inputs=state.inFlightIds??[];
+    state.receipt=null;
+    const saved=await this.store.getState(id);
+    const remaining=!completed||this.contextTrace.enabled()?await this.store.pendingMessages(id):[];
+    if(state.chatCancelRequested||state.stopPending)return;
+    // publishReply returns only after stable message IDs and completeInputs
+    // have committed. A later Planner failure cannot undo that transaction.
+    const settled=!completed&&!isAborted(event.data?.reason)&&receipt?.count>0&&!saved.replyDraft
+      &&!remaining.length&&!saved.pendingMessageIds?.length&&!state.pending.length
+      &&inputs.every(source=>receipt.sources.has(source))
+      &&(await Promise.all(inputs.map(source=>this.store.getMessage(id,source)))).every(m=>m?.status==='sent');
+    this.contextTrace.emit('delivery',owner.sessionId,{committed:receipt?.count??0,pending:remaining.length,
+      draftParts:saved.replyDraft?.parts.length??0,recovery:!!settled,chatQuiet:this.chatExecution(id).quiescent,globalQuiet:this.execution(id).quiescent});
+    if(state.chatCancelRequested||state.stopPending)return;
+    const successful=(completed||settled)&&!saved.replyDraft;
+    if(successful) {
       state.waitCount=0;state.proactiveIntent=null;this.turnMemories.delete(owner.sessionId);this.turnProfiles.delete(owner.sessionId);
-      const consumed=new Set(state.inFlightIds??[]);state.inFlightIds=[];
+      const consumed=new Set(inputs);
+      state.inFlightIds=(state.inFlightIds??[]).filter(source=>!consumed.has(source));
       for(const messageId of consumed)state.admitted.delete(messageId);
-      await this.store.completeInputs(id,[...consumed]);
-      await this.store.updateState(id,{chatNeedsReset:false});
+      if(completed)await this.store.completeInputs(id,[...consumed]);
+      if(!state.inFlightIds.length&&!state.pending.length)await this.store.updateState(id,{chatNeedsReset:false});
     } else if(!isAborted(event.data?.reason))this.report(id,{code:'COMPANION_MODEL_FAILED'});
-    if (event.data?.reason?.kind === 'completed') {
+    if(successful) {
+      this.contextTrace.emit('learning-queued',owner.sessionId,{kind:'memory-learning'});
       const task=this.learn(id);this.background.add(task);
       task.catch(error=>{if(!this.closed)this.ctx.logger.warn('COMPANION_LEARNING_FAILED: '+(error.code || error.message));})
         .finally(()=>this.background.delete(task));
@@ -1150,6 +1199,7 @@ export class CompanionRuntime {
     if(this.closed)return Promise.resolve();
     const state=this.state(id);if(state.stopPending||state.chatCancelRequested)return Promise.resolve();
     if(state.learningPromise)return state.learningPromise;
+    this.contextTrace.emit('learning-start',id,{kind:'memory-learning'});
     const controller=new AbortController();this.learningSignals.set(id,controller);
     const task=(async()=>{try {
       let result;

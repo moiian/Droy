@@ -40,7 +40,7 @@ class FixtureAdapter extends LlmAdapter {
     yield {type:'finish',reason:{kind:'stop'}};
   }
 }
-async function fixture(t,{window=16384,auto=false,tool=false,admission=false,visual=false,maxTokens=2048,refreshSnapshot=false,trace}={}){
+async function fixture(t,{window=16384,auto=false,tool=false,admission=false,visual=false,maxTokens=2048,refreshSnapshot=false,noGain,trace}={}){
   const ctx=new Context();
   t.after(()=>ctx.fiber.dispose());
   await ctx.plugin(Llm);
@@ -66,7 +66,7 @@ async function fixture(t,{window=16384,auto=false,tool=false,admission=false,vis
     return assembly;
   },{prepend:true});
   if(refreshSnapshot)agent.ctx.systemPrompt.context({name:'droy:shared-conversation',order:1000,interpolate:false,text:()=>JSON.stringify({messages,...(snapshotText?{snapshotText}:{})})});
-  if(admission)installPlannerAdmission(ctx,id=>id===agent.id?agent:undefined,trace).attach(agent,refreshSnapshot?async()=>{snapshotText='Synthetic recovered shared history: blue bicycle.';return true;}:undefined);
+  if(admission)installPlannerAdmission(ctx,id=>id===agent.id?agent:undefined,trace).attach(agent,noGain??(refreshSnapshot?async()=>{snapshotText='Synthetic recovered shared history: blue bicycle.';return true;}:undefined));
   else agent.ctx.on('agent/pre-step',async(payload,next)=>{
     if(payload.agent===agent){retirePlannerSnapshots(agent.session,payload);preStepPressure.push(ctx.tokenMeter.measure(agent.session).totalTokens);}return next();
   },{prepend:true});
@@ -247,4 +247,44 @@ test('real Planner offloads only redundant image occurrences, retaining the curr
   const original=agent.session.snapshotEvents().filter(e=>e.type==='user/message').flatMap(e=>e.data.content);
   assert.equal(original.filter(b=>b.type==='image'&&b.attachment.attachmentId===image.attachment.attachmentId&&!b.offloaded).length,2);
   assert.ok(agent.session.snapshotEvents().some(e=>e.type==='image/offload'));
+});
+
+test('A3B geometry, limits, missing dimensions, per-route budgets and offload',async()=>{
+  const {basaltTokens,imagePolicy,basaltPricing}=await import('../vision-budget.mjs');
+  for(const [w,h,n] of [[3072,2048,6144],[1536,1024,1536],[1024,683,672], // JPEG Q88, Q55 and PNG share geometry.
+    [1024,1024,1024],[320,2400,750],[336,320,100],[368,320,120],[1,1,64],[8192,8192,16384],[1,10000000,16384],[undefined,1,16384]])
+    assert.equal(basaltTokens(w,h),n);
+  const profile={droyVision:new Map([['a','basalt-daily'],['b','basalt-detail']]),requestImagePixelBudget:4194304,requestImageMaxBytes:1048576};
+  assert.deepEqual(['a','b','c'].map(m=>imagePolicy(profile,m).maxPixels),[699392,1572864,4194304]);
+  assert.equal(imagePolicy({...profile,requestImagePixelBudget:12345},'a').maxPixels,12345);
+  const pricing=basaltPricing(imagePolicy(profile,'a'),()=>assert.fail(),()=>'',()=>'omitted');
+  assert.deepEqual(pricing.priceImages([{attachment:{}},{attachment:{},offloaded:true}]).map(p=>p.visualTokens),[16384,0]);
+  assert.equal(requestStats({messages:[{content:[{type:'image',attachment:{width:3072,height:2048}}]}]}).visualTokens,6144);
+});
+
+test('real native meter and Planner use projected prices for three images, still reject oversized current input',async t=>{
+  const {basaltPricing}=await import('../vision-budget.mjs');
+  const {requestImageDimensions}=await import('@deepseek-ai/dsh-attachment');
+  const {agent,adapter,send,meter}=await fixture(t,{admission:true,visual:true,tool:true});
+  const pricing=basaltPricing({maxBytes:1048576},r=>requestImageDimensions(r.width,r.height,699392),()=>'preview',()=>'omitted');
+  adapter.imageRequestPricing=()=>pricing;
+  const images=['a','b','c'].map(name=>{const b=testImage(name);Object.assign(b.attachment,{width:1536,height:1024});return b;});
+  await send('Compare fixtures.',1,'史'.repeat(8300),'completed',images);
+  const last=adapter.calls.at(-1),stats=requestStats(last,pricing);
+  assert.equal(stats.visualTokens,2016);
+  assert.equal(stats.toolResults,1);assert.equal(stats.toolCalls,1);
+  assert.ok(meter.measure(agent.session).nodes.some(n=>n.tokens>=2016&&n.tokens<3000));
+  const before=adapter.calls.length;
+  await send('巨'.repeat(16000),2,'','error',images);
+  assert.equal(adapter.calls.length,before);
+});
+
+test('soft no-gain refresh is suppressed across tool steps and new input restores eligibility',async t=>{
+  let attempts=0;
+  const {send,adapter}=await fixture(t,{auto:true,admission:true,tool:true,refreshSnapshot:true,noGain:async()=>{attempts++;return false;}});
+  await send('First input',1,'旧'.repeat(10900));
+  assert.equal(adapter.calls.length,2);
+  assert.equal(attempts,1);
+  await send('Second input',2,'新'.repeat(10900));
+  assert.ok(attempts>1);
 });

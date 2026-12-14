@@ -486,7 +486,7 @@ export class CompanionLearning {
   async summarizePrefix(id,profile,page,after,count,state,previous,{locale,signal,maxContextTokens}) {
     const prefix=async n=>n===page.messages.length?page:await this.store.listMessages(id,{after,limit:n});
     let selected=await prefix(count),messages=activeMessages(selected.messages,state,locale,this.getStickers());
-    const key=fingerprint([profile.model,revision(state),after,previous.summaryState??previous.summary,messages]);
+    const key=fingerprint([profile.model,maxContextTokens,revision(state),after,previous.summaryState??previous.summary,messages]);
     const cached=this.summaryFailures.get(id);
     if(cached?.key===key&&cached.until>Date.now())fail('COMPANION_SUMMARY_RETRY_LATER');
     const retryable=new Set(['COMPANION_MODEL_MAX_TOKENS','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_INVALID_LEARNING','COMPANION_LEARNING_STATE_LIMIT','COMPANION_CONTEXT_COMPACTION_STALLED']);

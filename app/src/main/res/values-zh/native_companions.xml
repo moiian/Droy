@@ -139,4 +139,5 @@
     <string name="native_companion_export">导出</string>
     <string name="native_companion_export_done">聊天记录已保存</string>
     <string name="native_companion_export_failed">聊天记录导出失败，请重试</string>
+    <string name="native_companion_retry_busy">回复未完成，聊天就绪后可重试。</string>
 </resources>

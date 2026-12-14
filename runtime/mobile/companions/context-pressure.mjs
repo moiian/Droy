@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isAgentLoopRequest, CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm';
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction';
 import { retirePlannerSnapshots, retireFailedPlannerInputs } from './planner-snapshots.mjs';
@@ -47,7 +48,7 @@ const imagePressureCode='DROY_IMAGE_PRESSURE';
 
 // Reuse DSH's durable image-offload projection. Never remove original images
 // or tool pairs. The current turn's user and tool images remain protected.
-export function olderImageTargets(session,turn,keep) {
+export function olderImageTargets(session,turn,keep,deficit=Infinity,pricing) {
   const older=[];
   const start=session.snapshotEvents().findLast(e=>e.type==='turn/start'&&e.data.turn===turn)?.seq??Infinity;
   for(const seq of session.surface.nodes) {
@@ -57,12 +58,18 @@ export function olderImageTargets(session,turn,keep) {
     const message=session.deriveEventMessage(event);
     let index=0;
     for(const block of message?.content??[])if(block.type==='image'){
-      if(!block.offloaded)older.push({seq,index});
+      if(!block.offloaded)older.push({seq,index,block});
       index++;
     }
   }
   const selected=older.slice(0,Math.max(0,older.length-keep)),targets=new Map();
-  for(const {seq,index} of selected){if(!targets.has(seq))targets.set(seq,[]);targets.get(seq).push(index);}
+  const prices=pricing?.priceImages(selected.map(item=>item.block));
+  for(const [i,{seq,index}] of selected.entries()){
+    if(deficit<=0)break;
+    if(!targets.has(seq))targets.set(seq,[]);
+    targets.get(seq).push(index);
+    deficit-=Math.max(1,(prices?.[i]?.visualTokens??2048)-32);
+  }
   return [...targets].map(([seq,imageIndexes])=>({seq,imageIndexes}));
 }
 
@@ -100,7 +107,7 @@ function mergeImageTargets(...groups){
 // seam. A local pressure outcome is settled by AgentLoop before its error
 // hook runs native compaction; no already-built request is mutated.
 export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace()) {
-  const steps=new WeakMap(),refreshers=new WeakMap();
+  const steps=new WeakMap(),refreshers=new WeakMap(),stalled=new WeakMap();
   const position=(agent,turn,step)=>{
     let current=steps.get(agent);
     if(!current||current.turn!==turn||current.step!==step){
@@ -134,7 +141,8 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
     const route=agent.session.requestContext?.(),window=route?.provider===request.provider&&route?.model===request.model
       ?route.contextWindow:undefined;
     const step=planner?currentStep(agent):steps.get(agent),meter=planner?measurement(agent):undefined;
-    const stats=requestStats(request,ctx.llm.imageRequestPricing?.(request.provider,request.model)),nativeEstimate=meter?.totalTokens;
+    const pricing=ctx.llm.imageRequestPricing?.(request.provider,request.model);
+    const stats=requestStats(request,pricing),nativeEstimate=meter?.totalTokens;
     const cap=request.maxTokens,estimate=Math.max(stats.estimatedInput,nativeEstimate??0);
     const threshold=smallWindow(window)&&Number.isSafeInteger(cap)?pressureThreshold(window,cap):undefined;
     const hard=hardPressure(window,cap,estimate),engine=planner?resolvePlannerCompactor(ctx,agent):undefined;
@@ -147,13 +155,26 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
         step.localHard=false;
         if(!step.imageHandled&&stats.images>0) {
           const duplicate=stats.images>1?duplicateImageTargets(agent.session):[];
-          const older=estimate+cap+4096>window?olderImageTargets(agent.session,step.turn,0):[];
+          const deficit=estimate-(hard?window-cap-256:threshold)+1;
+          const older=!duplicate.length&&deficit>0?olderImageTargets(agent.session,step.turn,0,deficit,pricing):[];
           const targets=mergeImageTargets(duplicate,older);
-          if(targets.length){step.imageTargets=targets;rejected=imagePressureCode;}
+          if(targets.length){step.imageTargets=targets;step.dedup=duplicate.length>0;rejected=imagePressureCode;}
         }
       }
       if(!rejected&&planner&&(hard||(threshold>0&&estimate>=threshold))) {
+        const range=step&&engine?priorTurnCompactionRange(agent.session,step.turn):null;
+        const nodes=meter?.nodes??[],first=range?nodes.findIndex(n=>n.seq===range.start):-1;
+        const history=first<0?0:nodes.slice(first,nodes.findIndex(n=>n.seq===range.end)+1).reduce((n,item)=>n+item.tokens,0);
+        const shared=refreshers.has(agent)?Math.max(0,stats.snapshotTokens-2048):0;
+        const gap=Math.max(1,estimate-(hard?window-cap-256:threshold)+1);
+        // Do not include the evolving assistant tail in the cooldown key.
+        const key=createHash('sha256').update(JSON.stringify([request.provider,request.model,window,cap,
+          step?.turn,range,history,request.messages.filter(m=>m.role==='user'||m.source?.kind==='runtime-context')
+            .map(m=>m.content)])).digest('hex');
+        const last=stalled.get(agent);
         if(!step)decision='no-step';
+        else if(!hard&&last?.key===key&&Date.now()<last.until)decision='no-progress';
+        else if(!hard&&history<256&&shared<65)decision='no-progress';
         else if(step.attempts>=2||(!hard&&step.attempts>0))decision='retry-limit';
         else if(!hard&&engine?.config?.auto===false)decision='auto-disabled';
         else if(!engine&&!refreshers.has(agent))decision='no-compactor';
@@ -162,7 +183,8 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
           // auto hooks are disabled, absent or already used for this step.
           // Soft recovery respects the preset's automatic setting.
           rejected=hard?CONTEXT_WINDOW_EXCEEDED_CODE:pressureCode;
-          step.plan={code:rejected,hard,estimate,threshold,window,cap,snapshotTokens:stats.snapshotTokens};
+          step.plan={code:rejected,hard,estimate,threshold,window,cap,snapshotTokens:stats.snapshotTokens,
+            key,range,history,shared,gap};
           decision='recover';
         }
         if(hard&&step)step.localHard=true;
@@ -191,7 +213,8 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
       const step=position(agent,payload.turn,payload.step);
       if(payload.signal?.aborted)return next();
       if(payload.failure?.code===imagePressureCode&&step.imageTargets&&!step.imageHandled) {
-        step.imageHandled=true;
+        step.imageHandled=!step.dedup||step.dedupDone;
+        step.dedupDone=true;
         try{
           agent.session.append('image/offload',{targets:step.imageTargets});
           trace.emit('image-offload',agent.id,{turn:step.turn,step:step.step,offloadedImages:step.imageTargets.reduce((n,t)=>n+t.imageIndexes.length,0)});
@@ -204,24 +227,26 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
         const engine=resolvePlannerCompactor(ctx,agent),before=measurement(agent)?.totalTokens;
         const generation=agent.session.surface.replaceGeneration;
         const progress=()=>agent.session.surface.replaceGeneration>generation;
-        let error;
-        if(engine&&!payload.signal?.aborted) {
+        let error,sharedProgress=false,sharedError;
+        const refresh=refreshers.get(agent);
+        const tryShared=async gap=>{
+          if(payload.signal?.aborted||!refresh||plan.shared<65)return;
+          const maxContextTokens=Math.max(2048,plan.snapshotTokens-Math.max(256,gap+128));
+          try{sharedProgress=await refresh({signal:payload.signal,maxContextTokens});}
+          catch(cause){sharedError=cause?.code??'unknown';}
+        };
+        const sharedFirst=plan.shared>=plan.gap&&plan.history<plan.gap+256;
+        if(sharedFirst)await tryShared(plan.gap);
+        if(!sharedProgress&&engine&&plan.range&&(plan.hard||plan.history>=256)&&!payload.signal?.aborted) {
           try {
-            const range=priorTurnCompactionRange(agent.session,step.turn);
-            if(range)await engine.compactRegion(range.start,range.end,agent,payload.signal);
+            await engine.compactRegion(plan.range.start,plan.range.end,agent,payload.signal);
           }catch(cause){error=compactionErrorCode(cause);}
         }
         const after=measurement(agent)?.totalTokens,nativeProgress=progress();
-        let sharedProgress=false,sharedError;
-        const refresh=refreshers.get(agent);
-        if(!payload.signal?.aborted&&refresh&&plan.snapshotTokens>2048&&
-          (!nativeProgress||plan.estimate-Math.max(0,(before??0)-(after??0))>=plan.threshold)) {
-          // Tighten only the rolling conversation budget, never trim the
-          // current input or delete stored messages. Recompute through the
-          // existing grounded summary mechanism, not string slicing.
-          try{sharedProgress=await refresh({signal:payload.signal,maxContextTokens:Math.max(2048,Math.floor(plan.snapshotTokens*0.65))});}
-          catch(cause){sharedError=cause?.code??'unknown';}
-        }
+        const remaining=plan.gap-Math.max(0,(before??0)-(after??0));
+        if(!sharedFirst&&remaining>0)await tryShared(remaining);
+        if(!nativeProgress&&!sharedProgress)stalled.set(agent,{key:plan.key,until:Date.now()+30000});
+        else stalled.delete(agent);
         trace.emit('pressure-compaction',agent.id,{turn:step.turn,step:step.step,before,after,error,
           compactorAvailable:!!engine,autoEnabled:engine?.config?.auto,hard:plan.hard,
           pressureAttempts:step.attempts,nativeProgress,sharedProgress});

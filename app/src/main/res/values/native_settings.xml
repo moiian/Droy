@@ -196,4 +196,5 @@
     <string name="native_settings_setup_add_first">Add your first provider</string>
     <string name="native_settings_setup_model_hint">Choose a model after adding a provider, then test it.</string>
     <string name="native_settings_setup_sequence">%1$d  %2$s</string>
+    <string name="native_settings_basalt">Basalt Qwen4 A3B vision</string>
 </resources>

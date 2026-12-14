@@ -36,7 +36,7 @@ internal fun NativeModelEditor(initial: NativeSettingsModelEntry?, namespace: St
     var advanced by rememberSaveable { mutableStateOf(false) }
     val originalExtra = remember(initial) { original.extraJson ?: JSONObject().apply {
         val source = original.savedJson?.let(::JSONObject) ?: JSONObject()
-        for (key in listOf("compat", "description", "imagePixelBudget", "imageMaxBytes", "systemPromptUpdate", "toolUpdate")) if (source.has(key)) put(key, source.opt(key))
+        for (key in listOf("droyVision", "compat", "description", "imagePixelBudget", "imageMaxBytes", "systemPromptUpdate", "toolUpdate")) if (source.has(key)) put(key, source.opt(key))
     }.toString() }
     var extra by rememberSaveable { mutableStateOf(originalExtra) }
     var extraValid by remember { mutableStateOf(true) }

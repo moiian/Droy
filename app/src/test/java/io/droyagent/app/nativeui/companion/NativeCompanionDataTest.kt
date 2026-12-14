@@ -11,6 +11,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeCompanionDataTest {
+    @Test fun roleEffortRoundTripsAndIndependentWorkDoesNotHideChatRetry() {
+        val model = NativeCompanionJson.model(JSONObject("""{"provider":"p","model":"m","reasoningEffort":"xhigh"}"""))
+        val patch = NativeCompanionJson.patch(NativeCompanionProfilePatch(model = model))
+        assertEquals("xhigh", NativeCompanionJson.model(patch.getJSONObject("model")).reasoningEffort)
+        assertFalse(NativeCompanionJson.patch(NativeCompanionProfilePatch(model = model.copy(reasoningEffort = null)))
+            .getJSONObject("model").has("reasoningEffort"))
+        val status = NativeCompanionStatus("error", chatExecution = NativeCompanionExecution(true, false),
+            execution = NativeCompanionExecution(false, false))
+        assertTrue(status.processing)
+        assertTrue(status.canRetryChat)
+        assertFalse(status.copy(chatExecution = NativeCompanionExecution(false, false)).canRetryChat)
+        assertFalse(status.copy(chatExecution = NativeCompanionExecution(true, true)).canRetryChat)
+    }
+
     @Test fun aWorkOnlyCompanionRemainsStoppableUntilTheWholeExecutionSettles() {
         val wire = JSONObject().put("phase", "idle")
             .put("chatExecution", JSONObject().put("quiescent", true).put("cancelRequested", true))

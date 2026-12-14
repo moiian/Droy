@@ -241,9 +241,13 @@ fun CompanionChatScreen(
             if (!replyNoticeDismissed && (state.status.phase == "error" || state.status.error != null)) {
                 val needsModel = companionNeedsModel(state.status.error)
                 val retry: (() -> Unit)? = if (needsModel) onConfigureModels
-                    else if (state.runtime.ready && !active && !state.stopRequested) model::retryTurn else null
+                    else if (state.runtime.ready && state.status.canRetryChat && !state.stopRequested) model::retryTurn else null
                 io.droyagent.app.nativeui.ui.DroyErrorNotice(
-                    stringResource(if (needsModel) R.string.native_companion_configure_model else R.string.native_companion_reply_failed),
+                    stringResource(when {
+                        needsModel -> R.string.native_companion_configure_model
+                        retry == null -> R.string.native_companion_retry_busy
+                        else -> R.string.native_companion_reply_failed
+                    }),
                     { replyNoticeDismissed = true }, retry, Modifier.testTag("native-companion-regenerate"),
                     actionIcon = if (needsModel) R.drawable.native_ui_model else R.drawable.native_ui_refresh,
                     actionLabel = stringResource(if (needsModel) R.string.native_companion_model else R.string.native_companion_regenerate))

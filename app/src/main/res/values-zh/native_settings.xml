@@ -196,4 +196,5 @@
     <string name="native_settings_setup_add_first">先添加一个服务商</string>
     <string name="native_settings_setup_model_hint">添加后选择模型，再完成测试</string>
     <string name="native_settings_setup_sequence">%1$d  %2$s</string>
+    <string name="native_settings_basalt">Basalt Qwen4 A3B 视觉预算</string>
 </resources>

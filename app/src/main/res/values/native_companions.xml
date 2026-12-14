@@ -139,4 +139,5 @@
     <string name="native_companion_export">Export</string>
     <string name="native_companion_export_done">Chat history saved</string>
     <string name="native_companion_export_failed">Chat export failed; please retry</string>
+    <string name="native_companion_retry_busy">Reply incomplete. Retry when the chat is ready.</string>
 </resources>

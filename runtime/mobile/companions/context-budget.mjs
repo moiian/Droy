@@ -31,10 +31,15 @@ export function replyImageIds(messages,{targetId,inFlightIds=[],window,cap}={}){
 // Summary calls have independent completion and reasoning budgets. Only
 // select reasoning efforts that the exact adapter route actually declares.
 export function summaryReasoningEffort(info) {
-  return ['off','minimal','low'].find(id=>info?.reasoning?.efforts?.some(e=>e.id===id));
+  return ['low','minimal','off'].find(id=>info?.reasoning?.efforts?.some(e=>e.id===id));
 }
 export function smallWindowControls(controls,info,kind='planner',summaryAttempt=0) {
   const window=info?.context?.contextWindow;
+  if(controls.reasoningEffort!==undefined && (!['planner','replyer','proactive'].includes(kind)
+    || !info?.reasoning?.efforts?.some(e=>e.id===controls.reasoningEffort))) {
+    const {reasoningEffort,...rest}=controls;
+    controls=rest;
+  }
   if(kind==='conversation-summary') {
     const effort=summaryReasoningEffort(info);
     const maxTokens=Number.isSafeInteger(window)&&window>0
@@ -74,16 +79,22 @@ export function replyVisualCapability(options,prepared) {
 export function requestStats(request,pricing) {
   const blocks=(request.messages??[]).flatMap(m=>m.content??[]).filter(b=>b.type==='image');
   const prices=pricing?.priceImages(blocks);
-  let imageIndex=0,visualTokens=0;
+  let imageIndex=0,visualTokens=0,targetWidth=0,targetHeight=0;
   let estimatedInput=textEstimate(request.system??'')+16,images=0,toolResults=0,toolCalls=0,snapshots=0,snapshotTokens=0;
   for(const m of request.messages??[]) {
     let cost=8;
     for(const block of m.content??[]) {
       if(block.type==='image'){
         const price=prices?.length===blocks.length?prices[imageIndex]:undefined;imageIndex++;
-        const visual=block.offloaded===true?0:Number.isFinite(price?.visualTokens)&&price.visualTokens>=0?price.visualTokens:imageEstimate;
+        // Unknown routes have no universal ceiling. Keep the historical floor
+        // and reserve more for large sources without guessing their encoder.
+        const pixels=block.attachment?.width*block.attachment?.height;
+        const fallback=Number.isFinite(pixels)?Math.max(imageEstimate,Math.ceil(pixels/1024)):imageEstimate;
+        const visual=block.offloaded===true?0:Number.isFinite(price?.visualTokens)&&price.visualTokens>0?price.visualTokens:fallback;
+        targetWidth=Math.max(targetWidth,price?.targetWidth??0);
+        targetHeight=Math.max(targetHeight,price?.targetHeight??0);
         if(!block.offloaded)images++;
-        visualTokens+=visual;cost+=visual+(price?textEstimate(price.text??''):32);continue;
+        visualTokens+=visual;cost+=visual+Math.max(32,textEstimate(price?.text??''));continue;
       }
       if(block.type==='tool-call')toolCalls++;
       cost+=8+textEstimate(typeof block.text==='string'?block.text:JSON.stringify(block));
@@ -93,7 +104,7 @@ export function requestStats(request,pricing) {
     estimatedInput+=cost;
   }
   estimatedInput+=request.tools?.length?jsonEstimate(request.tools):0;
-  return {estimatedInput,images,visualTokens,toolResults,toolCalls,snapshots,snapshotTokens};
+  return {estimatedInput,images,visualTokens,targetWidth,targetHeight,pricing:pricing?.source??(pricing?"native":"fallback"),toolResults,toolCalls,snapshots,snapshotTokens};
 }
 export const hardPressure=(window,cap,estimate)=>smallWindow(window)&&Number.isSafeInteger(cap)&&estimate+cap+256>window;
 export const pressureThreshold=(window,cap)=>Math.floor(Math.min(window*0.8,window-cap-4096));
@@ -109,16 +120,16 @@ export function chatReplyReceipt(value) {
 
 // No text, raw model/provider IDs, paths, external addresses, source IDs,
 // or error messages are written. Local opt-in marker; bounded log, no upload.
-const events=new Set(['request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload','pressure-decision','retry-input-dedup']);
+const events=new Set(['receive','enqueue','flush','dispatch','delivery','learning-start','learning-queued','request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload','pressure-decision','retry-input-dedup']);
 const kinds=new Set(['planner','replyer','conversation-summary','compaction','memory-learning','memory-recall','expression-selection','sticker-selection','proactive','unknown']);
 const finishKinds=new Set(['stop','tool-calls','max-tokens','error','aborted','completed','blocked','cancelled','unknown']);
 const errorCodes=new Set(['CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','DROY_IMAGE_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','COMPANION_MODEL_MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE','COMPANION_INVALID_LEARNING','COMPANION_SUMMARY_RETRY_LATER','COMPANION_LEARNING_SOURCE_REQUIRED','COMPANION_LEARNING_STATE_LIMIT','COMPACTION_NOT_SMALLER','COMPACTION_EMPTY_SUMMARY','COMPACTION_SURFACE_CHANGED','COMPACTION_UNBALANCED','COMPACTION_NO_TURN','UNSUPPORTED_CONTENT']);
-const numericFields=['turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','visualTokens','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages','pressureAttempts','retiredInputs','reasoningChars','textChars','requestedImages','verifiedImages'];
+const numericFields=['committed','draftParts','targetWidth','targetHeight','turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','visualTokens','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages','pressureAttempts','retiredInputs','reasoningChars','textChars','requestedImages','verifiedImages'];
 const safeError=value=>errorCodes.has(value)?value:'unknown';
 export function createContextTrace(home=process.env.DSH_HOME) {
   const directory=home?join(home,'logs'):null,marker=directory?join(directory,'context-trace.enabled'):null;
   const file=directory?join(directory,'context-trace.jsonl'):null,sessionIds=new Map(),routes=new Map();
-  let serial=0;
+  let serial=0;const origin=Date.now();
   const enabled=()=>!!marker&&existsSync(marker);
   function alias(map,key) {
     if(key==null)return undefined;
@@ -128,17 +139,18 @@ export function createContextTrace(home=process.env.DSH_HOME) {
   function emit(event,session,fields={}) {
     if(!enabled()||!events.has(event))return;
     try {
-      const entry={event,session:alias(sessionIds,session),time:Date.now()};
+      const entry={event,session:alias(sessionIds,session),time:Date.now(),relativeMs:Date.now()-origin};
+      if(['basalt','native','fallback'].includes(fields.pricing))entry.pricing=fields.pricing;
       if(kinds.has(fields.kind))entry.kind=fields.kind;
       if(finishKinds.has(fields.finish))entry.finish=fields.finish;
       if(fields.error!==undefined)entry.error=safeError(fields.error);
-      if(['off','minimal','low','medium','high','max','default'].includes(fields.reasoningEffort))entry.reasoningEffort=fields.reasoningEffort;
+      if(['off','minimal','low','medium','high','xhigh','max','default'].includes(fields.reasoningEffort))entry.reasoningEffort=fields.reasoningEffort;
       if(['image','text','disabled','explicit','unknown'].includes(fields.visualCapability))entry.visualCapability=fields.visualCapability;
       if(typeof fields.request==='number')entry.request=fields.request;
       if(fields.route!==undefined)entry.route=alias(routes,fields.route);
       if(typeof fields.recovery==='boolean')entry.recovery=fields.recovery;
       if(typeof fields.hasUsage==='boolean')entry.hasUsage=fields.hasUsage;
-      for(const key of ['compactorAvailable','autoEnabled','stepAvailable','hard','nativeProgress','sharedProgress'])if(typeof fields[key]==='boolean')entry[key]=fields[key];
+      for(const key of ['ready','chatQuiet','globalQuiet','compactorAvailable','autoEnabled','stepAvailable','hard','nativeProgress','sharedProgress'])if(typeof fields[key]==='boolean')entry[key]=fields[key];
       if(['no-step','retry-limit','auto-disabled','no-compactor','recover','shared-failed','no-progress'].includes(fields.decision))entry.decision=fields.decision;
       if(['reply','quiet','work','wait','none'].includes(fields.action))entry.action=fields.action;
       for(const key of numericFields)if(Number.isFinite(fields[key])&&fields[key]>=0)entry[key]=fields[key];
