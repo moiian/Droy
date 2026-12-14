@@ -74,7 +74,10 @@ struct Reader {
     std::vector<std::string> strings(size_t maximum) {
         size_t count = number(); require(count <= maximum, "too_many_arguments");
         std::vector<std::string> result; result.reserve(count);
-        while (count--) result.push_back(text()); return result;
+        while (count--) {
+            result.push_back(text());
+        }
+        return result;
     }
     void end() const { require(at == bytes.size(), "trailing_request_data"); }
 };
