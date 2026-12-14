@@ -33,12 +33,20 @@ export function smallWindowControls(controls,info,kind='planner') {
   const limit=kind==='conversation-summary'?1024:2048;
   return {...controls,maxTokens:kind==='conversation-summary'?Math.min(controls.maxTokens??info.defaultMaxTokens??limit,limit):controls.maxTokens??info.defaultMaxTokens??limit};
 }
-export function requestStats(request) {
+export function requestStats(request,pricing) {
+  const blocks=(request.messages??[]).flatMap(m=>m.content??[]).filter(b=>b.type==='image');
+  const prices=pricing?.priceImages(blocks);
+  let imageIndex=0,visualTokens=0;
   let estimatedInput=textEstimate(request.system??'')+16,images=0,toolResults=0,toolCalls=0,snapshots=0,snapshotTokens=0;
   for(const m of request.messages??[]) {
     let cost=8;
     for(const block of m.content??[]) {
-      if(block.type==='image'){if(block.offloaded===true){cost+=32;continue;}images++;cost+=imageEstimate;continue;}
+      if(block.type==='image'){
+        const price=prices?.length===blocks.length?prices[imageIndex]:undefined;imageIndex++;
+        const visual=Number.isFinite(price?.visualTokens)&&price.visualTokens>=0?price.visualTokens:block.offloaded===true?0:imageEstimate;
+        if(!block.offloaded)images++;
+        visualTokens+=visual;cost+=visual+(price?textEstimate(price.text??''):32);continue;
+      }
       if(block.type==='tool-call')toolCalls++;
       cost+=8+textEstimate(typeof block.text==='string'?block.text:JSON.stringify(block));
     }
@@ -47,7 +55,7 @@ export function requestStats(request) {
     estimatedInput+=cost;
   }
   estimatedInput+=request.tools?.length?jsonEstimate(request.tools):0;
-  return {estimatedInput,images,toolResults,toolCalls,snapshots,snapshotTokens};
+  return {estimatedInput,images,visualTokens,toolResults,toolCalls,snapshots,snapshotTokens};
 }
 export const hardPressure=(window,cap,estimate)=>smallWindow(window)&&Number.isSafeInteger(cap)&&estimate+cap+256>window;
 export const pressureThreshold=(window,cap)=>Math.floor(Math.min(window*0.8,window-cap-4096));
@@ -66,8 +74,8 @@ export function chatReplyReceipt(value) {
 const events=new Set(['request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload']);
 const kinds=new Set(['planner','replyer','conversation-summary','compaction','memory-learning','memory-recall','expression-selection','sticker-selection','proactive','unknown']);
 const finishKinds=new Set(['stop','tool-calls','max-tokens','error','aborted','completed','blocked','cancelled','unknown']);
-const errorCodes=new Set(['CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','DROY_IMAGE_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE']);
-const numericFields=['turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages'];
+const errorCodes=new Set(['CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','DROY_IMAGE_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','COMPANION_MODEL_MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE']);
+const numericFields=['turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','visualTokens','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages'];
 const safeError=value=>errorCodes.has(value)?value:'unknown';
 export function createContextTrace(home=process.env.DSH_HOME) {
   const directory=home?join(home,'logs'):null,marker=directory?join(directory,'context-trace.enabled'):null;

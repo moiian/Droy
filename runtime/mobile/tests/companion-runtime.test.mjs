@@ -1813,3 +1813,16 @@ test('a memory open waiting for profile lookup cannot create a worker after runt
     await assert.rejects(stat(join(f.directory, 'kaka', 'memory')), error => error.code === 'ENOENT');
   } finally { release(); f.store.getProfile = original; }
 });
+
+test('chat reply tool renders only one receipt while real long Chinese reply remains in history',async t=>{
+  const body='这是一段合成测试回复。'.repeat(150);
+  const f=await fixture(t,{stream:async function*(){yield {type:'text-delta',text:body};yield {type:'finish',reason:{kind:'stop'}};}});
+  await f.store.appendMessage('kaka',{id:'long-reply-test',role:'user',text:'Synthetic long reply request'});
+  const agent=await f.runtime.agent('kaka'),tool=f.ctx.tools.get('companion_reply',agent);
+  const result=await tool.execute({msg_id:'long-reply-test',reply_reference:'Synthetic long reply'}, {agent,concludeTurn(){}});
+  assert.equal(result.text,body);
+  const rendered=tool.output.render({},result);
+  assert.ok(!JSON.stringify(rendered).includes(body));
+  assert.ok(JSON.stringify(rendered).includes(result.messageIds[0]));
+  assert.equal((await f.store.getMessage('kaka',result.messageIds[0])).text,body);
+});

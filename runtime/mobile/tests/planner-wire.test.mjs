@@ -18,6 +18,7 @@ const {default:AgentRegistry}=await import('@deepseek-ai/dsh-agent');
 const {default:AgentLoop}=await import('@deepseek-ai/dsh-agent-loop');
 const {default:TokenMeter}=await import('@deepseek-ai/dsh-token-meter');
 const {default:Compaction}=await import('@deepseek-ai/dsh-compaction-basic');
+const imageOffload=await import('@deepseek-ai/dsh-compaction-image-offload');
 const {retirePlannerSnapshots}=await import('../companions/planner-snapshots.mjs');
 
 const {installPlannerAdmission,requestStats,smallWindowControls}=await import('../companions/context-pressure.mjs');
@@ -38,7 +39,7 @@ class FixtureAdapter extends LlmAdapter {
     yield {type:'finish',reason:{kind:'stop'}};
   }
 }
-async function fixture(t,{window=16384,auto=false,tool=false,admission=false}={}){
+async function fixture(t,{window=16384,auto=false,tool=false,admission=false,visual=false}={}){
   const ctx=new Context();
   t.after(()=>ctx.fiber.dispose());
   await ctx.plugin(Llm);
@@ -51,6 +52,7 @@ async function fixture(t,{window=16384,auto=false,tool=false,admission=false}={}
   if(tool)ctx.tools.register(defineTool({name:'fixture_tool',description:'Synthetic action.',parameters:{},output:{schema:{type:'json'},render:(_args,result)=>[{type:'text',text:JSON.stringify(result)}]},async execute(){return {ok:true};}}));
   await ctx.plugin(TokenMeter);
   await ctx.plugin(Compaction,{auto,headroomTokens:4096,maxTokens:1024});
+  if(visual)await ctx.plugin(imageOffload);
   await ctx.plugin(AgentLoop,{agents:[]});
   const agent=await ctx.agentLoop.create('fixture-loop-'+window,{provider:'fixture',model:'fixture',maxTokens:2048},{});
   let messages=1;
@@ -65,9 +67,9 @@ async function fixture(t,{window=16384,auto=false,tool=false,admission=false}={}
   else agent.ctx.on('agent/pre-step',async(payload,next)=>{
     if(payload.agent===agent){retirePlannerSnapshots(agent.session,payload);preStepPressure.push(ctx.tokenMeter.measure(agent.session).totalTokens);}return next();
   },{prepend:true});
-  async function send(text,n,snapshot='',expected='completed'){
+  async function send(text,n,snapshot='',expected='completed',images=[]){
     messages=n;snapshotText=snapshot;
-    agent.followup(createUserMessage({content:[{type:'text',text}],source:{kind:'user'}}));
+    agent.followup(createUserMessage({content:[{type:'text',text},...images],source:{kind:'user'}}));
     await agent.whenIdle();
     assert.equal(agent.session.snapshotEvents().findLast(e=>e.type==='turn/end')?.data.reason.kind,expected);
   }
@@ -134,4 +136,22 @@ test('Replyer image selection protects current and explicitly targeted images',a
   const selected=replyImageIds(msgs,{window:16384,cap:2048,targetId:'m0',inFlightIds:['m4','m5']});
   assert.deepEqual([...selected],['i0','i4','i5']);
   assert.equal(msgs[0].attachments[0].id,'i0');
+});
+
+const testImage=name=>({type:'image',attachment:{attachmentId:'sha256:'+'a'.repeat(64),name,mediaType:'image/png',bytes:1,width:1,height:1}});
+test('real AgentLoop offloads old image occurrences under pressure and protects the new image',async t=>{
+  const {adapter,agent,send}=await fixture(t,{window:16384,auto:true,admission:true,visual:true});
+  await send('First synthetic image.',1,'','completed',[testImage('old-a'),testImage('old-b')]);
+  await send('Next synthetic image.',2,'','completed',[testImage('old-c')]);
+  await send('Compare a new synthetic image.',3,'','completed',[testImage('current')]);
+  const events=agent.session.snapshotEvents();
+  assert.ok(events.some(e=>e.type==='image/offload'));
+  const last=adapter.calls.at(-1);
+  const native=last.messages.flatMap(m=>m.content).filter(b=>b.type==='image'&&!b.offloaded);
+  assert.ok(native.some(b=>b.attachment.name==='current'));
+  assert.ok(events.some(e=>e.type==='user/message'&&e.data.content.some(b=>b.type==='image'&&b.attachment.name==='old-a'&&!b.offloaded)));
+});
+test('provider-declared image pricing supersedes fallback',()=>{
+  const stats=requestStats({messages:[{role:'user',content:[testImage('test')]}]}, {priceImages:()=>[{visualTokens:321,text:'visual placeholder'}]});
+  assert.equal(stats.visualTokens,321);
 });

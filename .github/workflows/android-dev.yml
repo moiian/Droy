@@ -27,7 +27,7 @@ jobs:
       - name: Install locked DSH dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
       - name: Context and companion regression
-        run: node --test runtime/mobile/tests/profile-parity.test.mjs runtime/mobile/tests/planner-snapshots.test.mjs runtime/mobile/tests/companion-runtime.test.mjs runtime/mobile/tests/planner-wire.test.mjs runtime/mobile/tests/companion-learning.test.mjs runtime/mobile/tests/companion-maibot-prompts.test.mjs
+        run: node --test runtime/mobile/tests/profile-parity.test.mjs runtime/mobile/tests/planner-snapshots.test.mjs runtime/mobile/tests/companion-runtime.test.mjs runtime/mobile/tests/planner-wire.test.mjs runtime/mobile/tests/companion-learning.test.mjs runtime/mobile/tests/companion-maibot-prompts.test.mjs runtime/mobile/tests/companion-maibot-learning.test.mjs
   build:
     needs: context-preflight
     if: github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability' && !contains(github.event.head_commit.message, '[context-probe]')

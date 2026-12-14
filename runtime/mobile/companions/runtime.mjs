@@ -414,7 +414,7 @@ export class CompanionRuntime {
     let text = '', completed = false;
     const request={...prepared.config,system,messages:history??[message(typeof input==='string'?input:JSON.stringify(input))],sessionId,signal};
     const window=prepared.context?.contextWindow;
-    const stats=requestStats(request),trace=this.contextTrace;
+    const stats=requestStats(request,this.ctx.llm.imageRequestPricing?.(request.provider,request.model)),trace=this.contextTrace;
     const stream=trace.stream(kind,request,{window},async function*(){
       if(hardPressure(window,request.maxTokens,stats.estimatedInput)){
         yield {type:'finish',reason:{kind:'error',failure:{code:'CONTEXT_WINDOW_EXCEEDED',message:'Context admission exceeded'}}};return;
@@ -425,7 +425,7 @@ export class CompanionRuntime {
       signal?.throwIfAborted();
       if (chunk.type === 'text-delta') { text += chunk.text; await onDelta?.(chunk.text); }
       if (chunk.type === 'finish') {
-        if (chunk.reason?.kind !== 'stop') fail(chunk.reason?.kind === 'aborted' ? 'COMPANION_CANCELLED' : chunk.reason?.failure?.code==='CONTEXT_WINDOW_EXCEEDED'?'COMPANION_CONTEXT_WINDOW_EXCEEDED':'COMPANION_MODEL_FAILED');
+        if (chunk.reason?.kind !== 'stop') fail(chunk.reason?.kind === 'aborted' ? 'COMPANION_CANCELLED' : chunk.reason?.kind==='max-tokens'?'COMPANION_MODEL_MAX_TOKENS':chunk.reason?.failure?.code==='CONTEXT_WINDOW_EXCEEDED'?'COMPANION_CONTEXT_WINDOW_EXCEEDED':'COMPANION_MODEL_FAILED');
         completed = true;
       }
     }
