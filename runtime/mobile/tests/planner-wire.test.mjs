@@ -1,5 +1,6 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import { createRequire,registerHooks } from 'node:module';
 import { pathToFileURL } from 'node:url';
 const installed=createRequire(new URL('../../dsh/package.json',import.meta.url));
@@ -140,7 +141,7 @@ test('Replyer image selection protects current and explicitly targeted images',a
   assert.equal(msgs[0].attachments[0].id,'i0');
 });
 
-const testImage=name=>({type:'image',attachment:{attachmentId:'sha256:'+'a'.repeat(64),name,mediaType:'image/png',bytes:1,width:1,height:1}});
+const testImage=name=>({type:'image',attachment:{attachmentId:'sha256:'+createHash('sha256').update(name).digest('hex'),name,mediaType:'image/png',bytes:1,width:1,height:1}});
 test('real AgentLoop offloads old image occurrences under pressure and protects the new image',async t=>{
   const {adapter,agent,send}=await fixture(t,{window:16384,auto:true,admission:true,visual:true});
   await send('First synthetic image.',1,'','completed',[testImage('old-a'),testImage('old-b')]);
@@ -232,4 +233,18 @@ test('manual retry of the same failed companion input does not accumulate live e
   assert.equal(snapshots(adapter.calls[0].messages).length,1);
   assert.equal(agent.session.snapshotEvents().filter(e=>e.type==='user/message'&&e.data.content[0]?.text===input).length,5,'all original attempts remain in durable log');
   assert.equal(agent.session.snapshotEvents().filter(e=>e.type==='turn/start').length,5,'same Planner session, no reset');
+});
+
+test('real Planner offloads only redundant image occurrences, retaining the current pixels and original log',async t=>{
+  const {adapter,agent,send}=await fixture(t,{window:16384,auto:true,admission:true,visual:true});
+  const image=testImage('duplicate-attachment'),different=testImage('distinct-attachment');
+  await send('Fictional image input',1,'','completed',[image]);
+  await send('Read that same image again and compare a second one',2,'','completed',[image,different]);
+  const last=adapter.calls.at(-1);
+  const live=last.messages.flatMap(m=>m.content).filter(b=>b.type==='image'&&!b.offloaded);
+  assert.equal(live.filter(b=>b.attachment.attachmentId===image.attachment.attachmentId).length,1);
+  assert.equal(live.filter(b=>b.attachment.attachmentId===different.attachment.attachmentId).length,1);
+  const original=agent.session.snapshotEvents().filter(e=>e.type==='user/message').flatMap(e=>e.data.content);
+  assert.equal(original.filter(b=>b.type==='image'&&b.attachment.attachmentId===image.attachment.attachmentId&&!b.offloaded).length,2);
+  assert.ok(agent.session.snapshotEvents().some(e=>e.type==='image/offload'));
 });

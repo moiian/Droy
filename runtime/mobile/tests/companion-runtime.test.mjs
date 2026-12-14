@@ -59,7 +59,7 @@ function fixtureModelText(input) {
   return 'Fictional companion response.';
 }
 
-async function fixture(t, { directory, store: suppliedStore, legacy = true, debounceMs = 1000, learningMessages = 12, stream, failWorkCreation = false,seedKakaModel=true,locale='en',beforeInitialize,withAttachments=false,inputModalities,workspaceIdPrefix='workspace-',workspaceSeeds=[] } = {}) {
+async function fixture(t, { directory, store: suppliedStore, legacy = true, debounceMs = 1000, learningMessages = 12, stream, failWorkCreation = false,seedKakaModel=true,locale='en',beforeInitialize,withAttachments=false,inputModalities,llmSetup,workspaceIdPrefix='workspace-',workspaceSeeds=[] } = {}) {
   const ownsDirectory = !directory;
   directory ??= await mkdtemp(join(tmpdir(), 'droy-companion-runtime-'));
   const store = suppliedStore ?? await (legacy ? openLegacyCompanionStore({ directory }) : CompanionStore.open({ directory }));
@@ -127,7 +127,7 @@ async function fixture(t, { directory, store: suppliedStore, legacy = true, debo
     if (failWorkCreation && input.meta.cwd.endsWith('/work')) return Promise.reject(new Error('FICTIONAL_WORK_START_FAILED'));
     return makeAgent(input, false);
   }, resume: input => makeAgent(input, true), get: id => agents.get(id) });
-  ctx.provide('llm', {
+  if(!llmSetup)ctx.provide('llm', {
     async prepareCall(config, signal) {
       const call = { config, signal }; calls.llm.push(call);
       return { config, inputModalities, async *stream(input) {
@@ -147,6 +147,7 @@ async function fixture(t, { directory, store: suppliedStore, legacy = true, debo
     async resolveCallConfig(config) { return config; },
   });
   if(withAttachments)await ctx.plugin(MobileAttachments,{dshHome:join(directory,'attachment-host')});
+  if(llmSetup)await llmSetup(ctx);
   await ctx.plugin({ name: 'companion-runtime-fixture', inject: ['tools', 'systemPrompt', 'settings', 'workspaceRegistry', 'workingDirectory', 'agentDefaultModel', 'droyInitialization', 'sessionController', 'agents', 'llm',...(withAttachments?['attachments']:[])],
     apply(scope) { runtimeContext = scope; } });
   const runtime = new CompanionRuntime({ ctx: runtimeContext, store, directory, options: { debounceMs, learningMessages, factLearningMessages: learningMessages,
@@ -1836,4 +1837,52 @@ test('nonempty chat reply at max tokens is delivered once with an explicit conti
   assert.equal(result.truncated,true);assert.equal(concluded,true);
   assert.match(result.text,/Output limit reached/);
   assert.equal((await f.store.getMessage('kaka',result.messageIds[0])).text,result.text);
+});
+
+test('actual OpenAI-compatible adapter sends verified Replyer pixels and summary-specific reasoning on a local mock endpoint',async t=>{
+  const requests=[];
+  const server=createServer(async(req,res)=>{
+    let body='';for await(const chunk of req)body+=chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    for(const item of [
+      '{"choices":[{"delta":{"role":"assistant","content":""},"index":0,"finish_reason":null}]}',
+      '{"choices":[{"delta":{"content":"Fictional visual reply."},"index":0,"finish_reason":null}]}',
+      '{"choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}',
+      '[DONE]'])res.write('data: '+item+'\n\n');
+    res.end();
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+  const previous=process.env.DROY_SYNTHETIC_PI_KEY;process.env.DROY_SYNTHETIC_PI_KEY='fictional-key';
+  t.after(()=>{if(previous===undefined)delete process.env.DROY_SYNTHETIC_PI_KEY;else process.env.DROY_SYNTHETIC_PI_KEY=previous;});
+  const f=await fixture(t,{withAttachments:true,llmSetup:async ctx=>{
+    const {default:Llm}=await import('@deepseek-ai/dsh-llm');
+    const PiAi=await import('@deepseek-ai/dsh-llm-pi-ai');
+    await ctx.plugin(Llm);
+    await ctx.plugin(PiAi,{providers:{'fixture-a':{
+      apiKeyEnv:'DROY_SYNTHETIC_PI_KEY',api:'openai-completions',baseURL:'http://127.0.0.1:'+server.address().port+'/v1',
+      models:[{id:'model-a',contextWindow:16384,maxTokens:2048,input:['text','image'],reasoningEfforts:{off:'none',high:'high'}},
+        {id:'model-text',contextWindow:16384,maxTokens:2048,input:['text']}]
+    }}});
+  }});
+  await f.store.updateProfile('kaka',{settings:{memoryEnabled:false,proactiveEnabled:false}});
+  const png=encodePng({width:2,height:2,channels:4,pixels:Buffer.alloc(16,150)});
+  const ref=await f.ctx.attachments.saveImage({data:png,mediaType:'image/png',name:'fixture-vision.png'});
+  await f.store.putUpload('kaka',{id:'wire-upload',name:ref.name,mediaType:'image/png',bytes:ref.bytes,ref,url:'/droy/companions/kaka/attachments/wire-upload'});
+  await f.store.appendMessage('kaka',{id:'wire-source',role:'user',type:'image',text:'Describe this synthetic image.',attachments:[{id:'wire-upload',name:ref.name,mediaType:'image/png',bytes:ref.bytes}]});
+  const agent=await f.runtime.agent('kaka'),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Describe the image.'});
+  const imageParts=body=>body.messages.flatMap(m=>Array.isArray(m.content)?m.content:[]).filter(b=>b.type==='image_url');
+  assert.equal(imageParts(requests.at(-1)).length,1);
+  assert.match(imageParts(requests.at(-1))[0].image_url.url,/^data:image\/png;base64,/);
+  const profile=await f.runtime.profileForUse('kaka');
+  await f.runtime.generate(profile,'Synthetic summary instruction',{messages:[]},{kind:'conversation-summary'});
+  const summary=requests.at(-1);
+  assert.equal(summary.max_completion_tokens??summary.max_tokens,3072);
+  assert.equal(summary.reasoning_effort,'none');
+  await f.store.updateProfile('kaka',{model:{provider:'fixture-a',model:'model-text'}});
+  await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Respond on text-only route.'});
+  assert.equal(imageParts(requests.at(-1)).length,0);
+  assert.equal((await f.store.getMessage('kaka','wire-source')).attachments[0].ref,undefined);
 });

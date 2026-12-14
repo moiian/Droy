@@ -66,6 +66,35 @@ export function olderImageTargets(session,turn,keep) {
   return [...targets].map(([seq,imageIndexes])=>({seq,imageIndexes}));
 }
 
+// Identical immutable attachment content can appear in both the user input
+// and companion_attachment tool result. Keep its latest live occurrence,
+// replace only redundant pixels with the native offload projection. Text,
+// tool pairs and all durable source refs remain available for re-reading.
+export function duplicateImageTargets(session) {
+  const seen=new Set(),targets=[];
+  for(const seq of [...session.surface.nodes].reverse()){
+    const event=session.eventAt(seq);
+    if(event?.type!=='user/message'&&event?.type!=='tool/result')continue;
+    const images=(session.deriveEventMessage(event)?.content??[]).filter(block=>block.type==='image');
+    const indexes=[];
+    for(let index=images.length-1;index>=0;index--){
+      const image=images[index],key=image.attachment?.attachmentId;
+      if(image.offloaded===true||typeof key!=='string'||!key)continue;
+      if(seen.has(key))indexes.unshift(index);else seen.add(key);
+    }
+    if(indexes.length)targets.unshift({seq,imageIndexes:indexes});
+  }
+  return targets;
+}
+function mergeImageTargets(...groups){
+  const result=new Map();
+  for(const group of groups)for(const {seq,imageIndexes} of group){
+    if(!result.has(seq))result.set(seq,new Set());
+    for(const index of imageIndexes)result.get(seq).add(index);
+  }
+  return [...result].map(([seq,indexes])=>({seq,imageIndexes:[...indexes].sort((a,b)=>a-b)}));
+}
+
 // DSH pre-step runs before admitting the new user message and projected
 // snapshot. Recheck the immutable, admitted request at the native stream
 // seam. A local pressure outcome is settled by AgentLoop before its error
@@ -116,8 +145,10 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
     if(!request.signal?.aborted&&smallWindow(window)) {
       if(planner&&step){
         step.localHard=false;
-        if(!step.imageHandled&&stats.images>0&&estimate+cap+4096>window) {
-          const targets=olderImageTargets(agent.session,step.turn,0);
+        if(!step.imageHandled&&stats.images>0) {
+          const duplicate=stats.images>1?duplicateImageTargets(agent.session):[];
+          const older=estimate+cap+4096>window?olderImageTargets(agent.session,step.turn,0):[];
+          const targets=mergeImageTargets(duplicate,older);
           if(targets.length){step.imageTargets=targets;rejected=imagePressureCode;}
         }
       }

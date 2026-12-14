@@ -81,7 +81,7 @@ export function requestStats(request,pricing) {
     for(const block of m.content??[]) {
       if(block.type==='image'){
         const price=prices?.length===blocks.length?prices[imageIndex]:undefined;imageIndex++;
-        const visual=Number.isFinite(price?.visualTokens)&&price.visualTokens>=0?price.visualTokens:block.offloaded===true?0:imageEstimate;
+        const visual=block.offloaded===true?0:Number.isFinite(price?.visualTokens)&&price.visualTokens>=0?price.visualTokens:imageEstimate;
         if(!block.offloaded)images++;
         visualTokens+=visual;cost+=visual+(price?textEstimate(price.text??''):32);continue;
       }
