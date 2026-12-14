@@ -87,18 +87,24 @@ cd "$project_dir"
 if [ "$skip_tests" = false ]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/tests -p 'test_*.py'
 fi
-printf 'Preparing locked Android Node payload...\n'
-if [ -n "${DROY_PATCHELF:-}" ]; then
-    python3 tools/prepare_android_node.py --output "$runtime_dir" --patchelf "$DROY_PATCHELF"
-else
-    python3 tools/prepare_android_node.py --output "$runtime_dir"
-fi
 if [ "$skip_dependencies" = false ]; then
     npm ci --ignore-scripts --no-audit --no-fund --prefix "$project_dir/runtime/dsh"
 else
     [ -f runtime/dsh/node_modules/@deepseek-ai/dsh/package.json ] || fail '--skip-deps requires an existing npm installation'
 fi
 node tools/prepare_dsh.mjs
+# These smoke tests require the generated DSH package and a synthetic native
+# bridge, not the Android binaries. Fail early before native payload builds.
+if [ "$skip_tests" = false ]; then
+    node --expose-internals runtime/mobile/tests/profile-smoke.mjs
+    node --expose-internals runtime/mobile/tests/profile-memory-active-smoke.mjs
+fi
+printf 'Preparing locked Android Node payload...\n'
+if [ -n "${DROY_PATCHELF:-}" ]; then
+    python3 tools/prepare_android_node.py --output "$runtime_dir" --patchelf "$DROY_PATCHELF"
+else
+    python3 tools/prepare_android_node.py --output "$runtime_dir"
+fi
 python3 tools/prepare_audio.py
 python3 tools/prepare_voice_models.py
 if [ -n "${DROY_CMAKE:-}" ]; then
@@ -120,8 +126,6 @@ if [ "$skip_tests" = false ]; then
     node --test runtime/execution/tests/*.test.mjs
     node --test runtime/memory/tests/*.test.mjs
     node --test runtime/privacy/tests/*.test.mjs
-    node --expose-internals runtime/mobile/tests/profile-smoke.mjs
-    node --expose-internals runtime/mobile/tests/profile-memory-active-smoke.mjs
     ./gradlew "$@" testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
 else
     ./gradlew "$@" :app:assembleDebug :app:assembleDebugAndroidTest

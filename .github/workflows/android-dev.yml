@@ -64,7 +64,9 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
       - name: Context regression tests independent of Android native downloads
         run: |
-          node --test runtime/mobile/tests/profile-parity.test.mjs runtime/mobile/tests/planner-snapshots.test.mjs runtime/mobile/tests/companion-runtime.test.mjs
+          node --test runtime/mobile/tests/profile-parity.test.mjs runtime/mobile/tests/planner-snapshots.test.mjs runtime/mobile/tests/companion-runtime.test.mjs runtime/mobile/tests/planner-wire.test.mjs
+      - name: Audit compaction test expectations
+        run: git grep -nE 'compaction\.config\.(headroomTokens|maxTokens)|headroomTokens[[:space:]]*:' -- runtime/mobile/tests tools/tests || true
       - name: Official host tests and development build
         run: bash tools/build.sh --skip-deps
       - name: Verify development APK and collect checksums

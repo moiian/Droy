@@ -98,8 +98,9 @@ try {
     assert.equal(compaction.config.thresholdRatio,0.8);
     assert.equal(compaction.config.retainRatio,0.16);
     assert.equal(compaction.config.retainTokens,undefined);
-    assert.equal(compaction.config.headroomTokens,65536);
-    assert.equal(compaction.config.maxTokens,65536);
+    // Standard uses the mobile budget; creator mode retains upstream defaults.
+    assert.equal(compaction.config.headroomTokens,agentPreset==='standard'?4096:65536);
+    assert.equal(compaction.config.maxTokens,agentPreset==='standard'?1024:65536);
     assert.equal(compaction.config.compactionRetries,1);
     assert.equal(compaction.config.maxOverflowRetries,1);
     assert.deepEqual(compaction.config.modelPolicies,[],`${agentPreset}: native defaults without Droy route policies`);
