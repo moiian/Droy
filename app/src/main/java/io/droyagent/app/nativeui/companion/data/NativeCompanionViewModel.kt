@@ -339,6 +339,23 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
             }
         }) { item -> api.upload(record.companionId, localMedia.bytes(item), item.mediaType, item.name) }
 
+    // User-selected document only: no background upload, no engine journal,
+    // and no provider configuration. Fetch every visible page before opening
+    // the destination so a failed read doesn't masquerade as a full export.
+    suspend fun exportHistory(id: String, companionName: String, userName: String, destination: Uri) = withContext(Dispatchers.IO) {
+        val connection = NativeRuntimeHost.connection() ?: throw NativeApiException("runtime_unavailable")
+        val transcript = companionTranscript(companionName, userName) { before ->
+            if (!connection.isCurrent()) throw NativeApiException("runtime_unavailable")
+            api.page(id, before).also {
+                if (!connection.isCurrent()) throw NativeApiException("runtime_unavailable")
+            }
+        }
+        if (!connection.isCurrent()) throw NativeApiException("runtime_unavailable")
+        val output = getApplication<Application>().contentResolver.openOutputStream(destination, "wt")
+            ?: throw NativeApiException("companion_export_failed")
+        output.bufferedWriter(Charsets.UTF_8).use { it.write(transcript) }
+    }
+
     fun loadOlder() {
         if (NativeCompanionWriteBarrier.frozen) return
         val id = _state.value.selectedCompanionId ?: return

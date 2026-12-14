@@ -1,6 +1,9 @@
 package io.droyagent.app.nativeui.companion.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -107,6 +110,27 @@ fun CompanionChatScreen(
     val clipboard = LocalClipboardManager.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    var exportOwner by rememberSaveable(companion.id) { mutableStateOf<String?>(null) }
+    var exportBusy by remember { mutableStateOf(false) }
+    val exportDone = stringResource(R.string.native_companion_export_done)
+    val exportFailed = stringResource(R.string.native_companion_export_failed)
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { destination ->
+        val owner = exportOwner
+        exportOwner = null
+        if (destination != null && owner != null && owner == companion.id) {
+            exportBusy = true
+            scope.launch {
+                try {
+                    model.exportHistory(owner, companion.name, state.userProfile.name, destination)
+                    snackbar.showSnackbar(exportDone)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    snackbar.showSnackbar(exportFailed)
+                } finally { exportBusy = false }
+            }
+        }
+    }
     val copied = stringResource(R.string.native_companion_copied)
     val copyFailed = stringResource(R.string.native_companion_copy_failed)
     val currentMessages by rememberUpdatedState(messages)
@@ -191,6 +215,14 @@ fun CompanionChatScreen(
                             if (status != null) Text(status, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         }
+                    }
+                    TextButton(onClick = {
+                        exportOwner = companion.id
+                        try { exportPicker.launch("Droy-chat.txt") }
+                        catch (_: Exception) { exportOwner = null; scope.launch { snackbar.showSnackbar(exportFailed) } }
+                    }, enabled = state.runtime.ready && !exportBusy && exportOwner == null,
+                        modifier = Modifier.testTag("native-companion-export")) {
+                        Text(stringResource(R.string.native_companion_export))
                     }
                     DroyIconAction(R.drawable.native_companion_more_vert, stringResource(R.string.native_companion_profile),
                         { onOpenCompanionProfile(companion.id) }, Modifier.testTag("native-open-companion-profile"))

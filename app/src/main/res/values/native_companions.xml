@@ -136,4 +136,7 @@
     <string name="native_companion_background_options">Background</string>
     <string name="native_companion_notification_remove_failed">The message was deleted, but its notification could not be cleared. Please try again later.</string>
     <string name="native_companion_notification_removals_pending">Notification cleanup is still pending. Retry it before deleting more messages.</string>
+    <string name="native_companion_export">Export</string>
+    <string name="native_companion_export_done">Chat history saved</string>
+    <string name="native_companion_export_failed">Chat export failed; please retry</string>
 </resources>
