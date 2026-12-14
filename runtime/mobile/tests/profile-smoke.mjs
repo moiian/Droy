@@ -164,7 +164,19 @@ try {
  // Standard preset, using its own creation/decorating path.
  const companions=ctx.get('droyCompanions'),companionId=initialCompanions[0].id;
  await companions.store.updateProfile(companionId,{model:{provider:'fixture',model:'fixture'},settings:{memoryEnabled:false,proactiveEnabled:false}});
- const companionAgent=await companions.agent(companionId);
+ // Preserve the real error stack before shutdown or DSH's fatal handler
+ // abbreviates it. This smoke uses a synthetic home and no real user data.
+ const reportFatal=(error)=>console.error('COMPANION_SMOKE_FATAL_STACK',error?.stack??String(error));
+ process.on('uncaughtExceptionMonitor',reportFatal);
+ let companionAgent;
+ try {
+   console.log('COMPANION_SMOKE_STAGE create');
+   companionAgent=await companions.agent(companionId);
+   console.log('COMPANION_SMOKE_STAGE created');
+ } catch(error) {
+   reportFatal(error);
+   throw error;
+ } finally {process.off('uncaughtExceptionMonitor',reportFatal);}
  assert.equal(ctx.agentPresets.composedPreset(companionAgent.ctx),'standard','low-level companion creation must actually mount Standard');
  const {resolvePlannerCompactor}=await import(new URL('../../generated/dsh/mobile/companions/context-pressure.mjs',import.meta.url));
  const companionEngine=resolvePlannerCompactor(companions.ctx,companionAgent);
