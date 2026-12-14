@@ -309,7 +309,7 @@ export function createCompanionHandler({ctx,runtime,store,assets=new URL('./asse
 export function installCompanions(ctx,bridge) {
   const startup={phase:'waiting'};
   ctx.provide('droyCompanionStartup',startup);
-  ctx.inject(['sessionController','workspaceRegistry','workingDirectory','agentDefaultModel','sessionPersistence','attachments','llm','droyInitialization'],async scope=>{
+  ctx.inject(['sessionController','workspaceRegistry','workingDirectory','agentDefaultModel','sessionPersistence','attachments','llm','agentPresets','droyInitialization'],async scope=>{
     let store,runtime;
     try {
       startup.phase='opening';

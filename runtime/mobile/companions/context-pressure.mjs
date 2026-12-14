@@ -4,7 +4,17 @@ import { retirePlannerSnapshots } from './planner-snapshots.mjs';
 import {createContextTrace,smallWindow,requestStats,hardPressure,pressureThreshold} from './context-budget.mjs';
 export * from './context-budget.mjs';
 const failure=code=>({type:'finish',reason:{kind:'error',failure:{code,message:code}}});
-const compactor=(ctx,agent)=>ctx.get('agentPresets')?.serviceFor?.(agent,'compaction')??agent.ctx.get('compaction');
+// The native backend lives in an isolated, retained preset generation. Do
+// not confuse an agent's scoped service visibility with the host registry.
+export function resolvePlannerCompactor(ctx,agent) {
+  const registries=new Set([ctx.get('agentPresets'),agent.ctx.get('agentPresets'),ctx.root?.get?.('agentPresets')]);
+  for(const registry of registries) {
+    const engine=registry?.serviceFor?.(agent,'compaction');
+    if(typeof engine?.compactIfNeeded==='function')return engine;
+  }
+  const engine=agent.ctx.get('compaction');
+  return typeof engine?.compactIfNeeded==='function'?engine:undefined;
+}
 const measurement=agent=>agent.ctx.get('tokenMeter')?.measure(agent.session);
 const pressureCode='DROY_CONTEXT_PRESSURE';
 const imagePressureCode='DROY_IMAGE_PRESSURE';
@@ -35,44 +45,84 @@ export function olderImageTargets(session,turn,keep) {
 // seam. A local pressure outcome is settled by AgentLoop before its error
 // hook runs native compaction; no already-built request is mutated.
 export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace()) {
-  const steps=new WeakMap();
+  const steps=new WeakMap(),refreshers=new WeakMap();
+  const position=(agent,turn,step)=>{
+    let current=steps.get(agent);
+    if(!current||current.turn!==turn||current.step!==step){
+      current={turn,step,attempts:0,imageHandled:false,localHard:false};
+      steps.set(agent,current);
+    }
+    return current;
+  };
+  const currentStep=agent=>{
+    // A step/start is committed before dispatch, even if a pre-step listener
+    // was missed. Use the durable position as a fallback, not a new retry
+    // counter on every attempted request.
+    const current=steps.get(agent);
+    if(current)return current;
+    const event=agent.session.snapshotEvents().findLast(e=>e.type==='step/start'||e.type==='step/end'||e.type==='turn/end');
+    if(event?.type==='step/start')return position(agent,event.data.turn,event.data.step);
+  };
   const stop=ctx.on('llm/stream',async function*(request,next){
     const agent=getAgent(request.sessionId);
     const planner=agent&&isAgentLoopRequest(request),summary=agent&&request.purpose==='compaction';
     if(!planner&&!summary){yield* next();return;}
     const route=agent.session.requestContext?.(),window=route?.provider===request.provider&&route?.model===request.model
       ?route.contextWindow:undefined;
-    const step=steps.get(agent),meter=planner?measurement(agent):undefined;
+    const step=planner?currentStep(agent):steps.get(agent),meter=planner?measurement(agent):undefined;
     const stats=requestStats(request,ctx.llm.imageRequestPricing?.(request.provider,request.model)),nativeEstimate=meter?.totalTokens;
     const cap=request.maxTokens,estimate=Math.max(stats.estimatedInput,nativeEstimate??0);
     const threshold=smallWindow(window)&&Number.isSafeInteger(cap)?pressureThreshold(window,cap):undefined;
-    const meta={...stats,window,nativeEstimate,threshold,turn:step?.turn,step:step?.step};
-    let rejected;
+    const hard=hardPressure(window,cap,estimate),engine=planner?resolvePlannerCompactor(ctx,agent):undefined;
+    const meta={...stats,window,nativeEstimate,threshold,turn:step?.turn,step:step?.step,
+      ...(planner?{compactorAvailable:!!engine,autoEnabled:engine?.config?.auto,stepAvailable:!!step,
+        pressureAttempts:step?.attempts,hard}: {})};
+    let rejected,decision;
     if(!request.signal?.aborted&&smallWindow(window)) {
-      if(planner&&step&&!step.imageHandled&&stats.images>0&&estimate+cap+4096>window) {
-        const targets=olderImageTargets(agent.session,step.turn,0);
-        if(targets.length){step.imageTargets=targets;rejected=imagePressureCode;}
+      if(planner&&step){
+        step.localHard=false;
+        if(!step.imageHandled&&stats.images>0&&estimate+cap+4096>window) {
+          const targets=olderImageTargets(agent.session,step.turn,0);
+          if(targets.length){step.imageTargets=targets;rejected=imagePressureCode;}
+        }
       }
-      if(!rejected&&planner&&step&&!step.pressure&&threshold>0&&estimate>=threshold&&compactor(ctx,agent)?.config?.auto!==false&&compactor(ctx,agent)) {
-        step.pressure=true;rejected=pressureCode;
-      } else if(!rejected&&hardPressure(window,cap,estimate))rejected=CONTEXT_WINDOW_EXCEEDED_CODE;
+      if(!rejected&&planner&&(hard||(threshold>0&&estimate>=threshold))) {
+        if(!step)decision='no-step';
+        else if(step.attempts>=2||(!hard&&step.attempts>0))decision='retry-limit';
+        else if(!hard&&engine?.config?.auto===false)decision='auto-disabled';
+        else if(!engine&&!refreshers.has(agent))decision='no-compactor';
+        else {
+          // Local hard rejection must get its own recovery even if native
+          // auto hooks are disabled, absent or already used for this step.
+          // Soft recovery respects the preset's automatic setting.
+          rejected=hard?CONTEXT_WINDOW_EXCEEDED_CODE:pressureCode;
+          step.plan={code:rejected,hard,estimate,threshold,window,cap,snapshotTokens:stats.snapshotTokens};
+          decision='recover';
+        }
+        if(hard&&step)step.localHard=true;
+      }
+      if(!rejected&&hard)rejected=CONTEXT_WINDOW_EXCEEDED_CODE;
     }
     yield* trace.stream(planner?'planner':'compaction',request,meta,async function*(){
+      if(decision)trace.emit('pressure-decision',request.sessionId,{...meta,decision,estimatedInput:estimate,outputCap:cap});
       if(rejected){trace.emit('admission',request.sessionId,{...meta,error:rejected,estimatedInput:estimate,outputCap:cap});yield failure(rejected);return;}
       yield* next();
     });
   });
-  function attach(agent) {
+  function attach(agent,refreshShared) {
+    if(refreshShared)refreshers.set(agent,refreshShared);
     agent.ctx.on('agent/pre-step',async(payload,next)=>{
       if(payload.agent===agent){
-        steps.set(agent,{turn:payload.turn,step:payload.step,pressure:false,handled:false,imageHandled:false});
+        position(agent,payload.turn,payload.step);
         retirePlannerSnapshots(agent.session,payload);
       }
       return next();
     },{prepend:true});
     agent.ctx.on('agent/request-error',async(payload,next)=>{
-      const step=steps.get(agent);
-      if(payload.agent===agent&&payload.failure?.code===imagePressureCode&&step?.imageTargets&&!step.imageHandled&&!payload.signal?.aborted) {
+      if(payload.agent!==agent)return next();
+      const step=position(agent,payload.turn,payload.step);
+      if(payload.signal?.aborted)return next();
+      if(payload.failure?.code===imagePressureCode&&step.imageTargets&&!step.imageHandled) {
         step.imageHandled=true;
         try{
           agent.session.append('image/offload',{targets:step.imageTargets});
@@ -81,21 +131,56 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
           return {kind:'retry'};
         }catch{return next();}
       }
-      if(payload.agent===agent&&payload.failure?.code===pressureCode&&step?.pressure&&!step.handled&&!payload.signal?.aborted) {
-        step.handled=true;
-        const before=measurement(agent)?.totalTokens;
+      if(step.plan&&payload.failure?.code===step.plan.code&&step.attempts<2) {
+        const plan=step.plan;delete step.plan;step.attempts++;
+        const engine=resolvePlannerCompactor(ctx,agent),before=measurement(agent)?.totalTokens;
+        const generation=agent.session.surface.replaceGeneration;
+        const progress=()=>agent.session.surface.replaceGeneration>generation;
         let error;
-        try {await compactor(ctx,agent)?.compactIfNeeded(agent,before>=pressureThreshold(agent.session.requestContext().contextWindow,agent.session.requestHeader().config.maxTokens)?'pressure':'context-overflow',payload.signal);}
-        catch(cause){error=cause?.code??'unknown';}
-        const after=measurement(agent)?.totalTokens;
-        trace.emit('pressure-compaction',agent.id,{turn:step.turn,step:step.step,before,after,error});
+        const compact=async trigger=>{
+          try{await engine.compactIfNeeded(agent,trigger,payload.signal);}
+          catch(cause){error=cause?.code??'unknown';}
+        };
+        if(engine) {
+          const trigger=before>=plan.threshold&&engine.config?.auto!==false?'pressure':'context-overflow';
+          await compact(trigger);
+          // The native pressure meter can disagree with Droy's admitted
+          // request (or its routed policy). Escalate once on hard pressure
+          // when the ordinary call committed no replacement.
+          if(!payload.signal?.aborted&&plan.hard&&!progress()&&trigger==='pressure')await compact('context-overflow');
+        }
+        const after=measurement(agent)?.totalTokens,nativeProgress=progress();
+        let sharedProgress=false,sharedError;
+        const refresh=refreshers.get(agent);
+        if(!payload.signal?.aborted&&refresh&&plan.snapshotTokens>2048&&
+          (!nativeProgress||plan.estimate-Math.max(0,(before??0)-(after??0))>=plan.threshold)) {
+          // Tighten only the rolling conversation budget, never trim the
+          // current input or delete stored messages. Recompute through the
+          // existing grounded summary mechanism, not string slicing.
+          try{sharedProgress=await refresh({signal:payload.signal,maxContextTokens:Math.max(2048,Math.floor(plan.snapshotTokens*0.65))});}
+          catch(cause){sharedError=cause?.code??'unknown';}
+        }
+        trace.emit('pressure-compaction',agent.id,{turn:step.turn,step:step.step,before,after,error,
+          compactorAvailable:!!engine,autoEnabled:engine?.config?.auto,hard:plan.hard,
+          pressureAttempts:step.attempts,nativeProgress,sharedProgress});
+        if(sharedError)trace.emit('pressure-decision',agent.id,{turn:step.turn,step:step.step,decision:'shared-failed',error:sharedError});
         if(payload.signal?.aborted)return next();
-        retirePlannerSnapshots(agent.session,payload);
-        return {kind:'retry'};
+        if(nativeProgress||sharedProgress||!plan.hard){
+          retirePlannerSnapshots(agent.session,payload);
+          trace.emit('request-retry',agent.id,{turn:step.turn,step:step.step,error:plan.code,recovery:true,pressureAttempts:step.attempts});
+          return {kind:'retry'};
+        }
+        // No durable or shared-context progress: preserve the canonical
+        // overflow and the original history, instead of retrying unchanged.
+        trace.emit('pressure-decision',agent.id,{turn:step.turn,step:step.step,decision:'no-progress',hard:true});
+        return undefined;
       }
+      if(step.localHard&&payload.failure?.code===CONTEXT_WINDOW_EXCEEDED_CODE)return undefined;
+      // Provider-reported overflow and unrelated failures keep their native
+      // recovery path. Only local admission owns the above bounded attempts.
       const action=await next();
-      if(payload.agent===agent&&action?.kind==='retry'&&!payload.signal?.aborted) {
-        trace.emit('request-retry',agent.id,{turn:step?.turn,step:step?.step,error:payload.failure?.code,recovery:true});
+      if(action?.kind==='retry'&&!payload.signal?.aborted) {
+        trace.emit('request-retry',agent.id,{turn:step.turn,step:step.step,error:payload.failure?.code,recovery:true});
         retirePlannerSnapshots(agent.session,payload);
       }
       return action;

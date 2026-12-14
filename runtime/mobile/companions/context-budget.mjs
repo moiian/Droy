@@ -71,11 +71,11 @@ export function chatReplyReceipt(value) {
 
 // No text, raw model/provider IDs, paths, external addresses, source IDs,
 // or error messages are written. Local opt-in marker; bounded log, no upload.
-const events=new Set(['request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload']);
+const events=new Set(['request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload','pressure-decision']);
 const kinds=new Set(['planner','replyer','conversation-summary','compaction','memory-learning','memory-recall','expression-selection','sticker-selection','proactive','unknown']);
 const finishKinds=new Set(['stop','tool-calls','max-tokens','error','aborted','completed','blocked','cancelled','unknown']);
 const errorCodes=new Set(['CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','DROY_IMAGE_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','COMPANION_MODEL_MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE']);
-const numericFields=['turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','visualTokens','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages'];
+const numericFields=['turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','visualTokens','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages','pressureAttempts'];
 const safeError=value=>errorCodes.has(value)?value:'unknown';
 export function createContextTrace(home=process.env.DSH_HOME) {
   const directory=home?join(home,'logs'):null,marker=directory?join(directory,'context-trace.enabled'):null;
@@ -98,6 +98,8 @@ export function createContextTrace(home=process.env.DSH_HOME) {
       if(fields.route!==undefined)entry.route=alias(routes,fields.route);
       if(typeof fields.recovery==='boolean')entry.recovery=fields.recovery;
       if(typeof fields.hasUsage==='boolean')entry.hasUsage=fields.hasUsage;
+      for(const key of ['compactorAvailable','autoEnabled','stepAvailable','hard','nativeProgress','sharedProgress'])if(typeof fields[key]==='boolean')entry[key]=fields[key];
+      if(['no-step','retry-limit','auto-disabled','no-compactor','recover','shared-failed','no-progress'].includes(fields.decision))entry.decision=fields.decision;
       if(['reply','quiet','work','wait','none'].includes(fields.action))entry.action=fields.action;
       for(const key of numericFields)if(Number.isFinite(fields[key])&&fields[key]>=0)entry[key]=fields[key];
       mkdirSync(directory,{recursive:true,mode:0o700});

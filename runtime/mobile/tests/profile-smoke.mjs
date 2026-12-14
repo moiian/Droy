@@ -92,6 +92,7 @@ try {
   assert.ok(ctx.get('droyPluginPolicy'),'phone tools require the prohibition policy');
   assert.equal(ctx.agentPresets.serviceFor(agent,'toolResultPruner'),undefined,`${agentPreset}: head/tail pruning must never activate`);
   const compaction=ctx.agentPresets.serviceFor(agent,'compaction');
+  assert.ok(compaction,`${agentPreset}: packaged preset must provide the compactor`);
   if(compaction){
     assert.equal(compaction.constructor.name,'BasicCompactionEngine',`${agentPreset}: native DSH engine`);
     assert.equal(compaction.config.auto,true);
@@ -159,6 +160,19 @@ try {
     finally { restore(); }
   }
  }
+ // Check the real CompanionRuntime's injection scope against the retained
+ // Standard preset, using its own creation/decorating path.
+ const companions=ctx.get('droyCompanions'),companionId=initialCompanions[0].id;
+ await companions.store.updateProfile(companionId,{model:{provider:'fixture',model:'fixture',maxTokens:2048},settings:{memoryEnabled:false,proactiveEnabled:false}});
+ const companionAgent=await companions.agent(companionId);
+ const {resolvePlannerCompactor}=await import(new URL('../../generated/dsh/mobile/companions/context-pressure.mjs',import.meta.url));
+ const companionEngine=resolvePlannerCompactor(companions.ctx,companionAgent);
+ assert.ok(companionEngine,'owned companion resolves its actual preset compactor from the production host scope');
+ assert.equal(companionEngine,ctx.agentPresets.serviceFor(companionAgent,'compaction'));
+ assert.equal(companionEngine.config.auto,true);
+ assert.equal(companionEngine.config.headroomTokens,4096);
+ assert.equal(companionEngine.config.maxTokens,1024);
+ console.log('PASS: packaged companion resolves native Standard compactor');
  const locale=ctx.settings.describe().find(item=>item.ns==='locale');assert.ok(locale,'locale settings must exist');
  assert.match(JSON.stringify(locale),/"preference":"zh"/);
  for(const path of ['/','/api','/droy/preferences','/droy/ready','/droy/shutdown','/droy/notify/plugin','/assets/unknown.js'])assert.equal((await fetch(`http://127.0.0.1:${port}${path}`)).status,401);

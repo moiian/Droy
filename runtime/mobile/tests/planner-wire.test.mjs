@@ -39,7 +39,7 @@ class FixtureAdapter extends LlmAdapter {
     yield {type:'finish',reason:{kind:'stop'}};
   }
 }
-async function fixture(t,{window=16384,auto=false,tool=false,admission=false,visual=false,maxTokens=2048}={}){
+async function fixture(t,{window=16384,auto=false,tool=false,admission=false,visual=false,maxTokens=2048,refreshSnapshot=false,trace}={}){
   const ctx=new Context();
   t.after(()=>ctx.fiber.dispose());
   await ctx.plugin(Llm);
@@ -60,10 +60,12 @@ async function fixture(t,{window=16384,auto=false,tool=false,admission=false,vis
   let snapshotText='';
   agent.ctx.on('system-prompt/assemble',async (_assembly,_context,next)=>{
     const assembly=await next();
+    assembly.contexts=assembly.contexts.filter(x=>x.name!=='droy:shared-conversation');
     assembly.contexts.push({name:'droy:shared-conversation',text:JSON.stringify({messages,...(snapshotText?{snapshotText}:{})}),interpolate:false});
     return assembly;
   },{prepend:true});
-  if(admission)installPlannerAdmission(ctx,id=>id===agent.id?agent:undefined).attach(agent);
+  if(refreshSnapshot)agent.ctx.systemPrompt.context({name:'droy:shared-conversation',order:1000,interpolate:false,text:()=>JSON.stringify({messages,...(snapshotText?{snapshotText}:{})})});
+  if(admission)installPlannerAdmission(ctx,id=>id===agent.id?agent:undefined,trace).attach(agent,refreshSnapshot?async()=>{snapshotText='Synthetic recovered shared history: blue bicycle.';return true;}:undefined);
   else agent.ctx.on('agent/pre-step',async(payload,next)=>{
     if(payload.agent===agent){retirePlannerSnapshots(agent.session,payload);preStepPressure.push(ctx.tokenMeter.measure(agent.session).totalTokens);}return next();
   },{prepend:true});
@@ -188,4 +190,25 @@ test('32K Planner actually dispatches configured 4096 output',async t=>{
   const {adapter,send}=await fixture(t,{window:32768,auto:true,admission:true,maxTokens:4096});
   await send('Synthetic long-form request.',1);
   assert.equal(adapter.calls.at(-1).maxTokens,4096);
+});
+
+test('hard admission recovers with native auto disabled, re-admits a registered refreshed snapshot and retains original history',async t=>{
+  const events=[];
+  const trace={emit:(event,_session,fields)=>events.push({event,...fields}),async *stream(_kind,_request,_meta,next){yield* next();}};
+  const {agent,adapter,send}=await fixture(t,{window:16384,auto:false,admission:true,refreshSnapshot:true,trace,tool:true});
+  for(let n=1;n<=8;n++)await send('Synthetic earlier turn '+n+' '+'保留蓝色自行车。'.repeat(90),n);
+  await send('Current fictional question must survive.',9,'过去的合成历史。'.repeat(1250));
+  const hard=events.find(e=>e.event==='admission'&&e.error==='CONTEXT_WINDOW_EXCEEDED');
+  assert.ok(hard,'hard local rejection must be observed, not just a provider error');
+  assert.equal(hard.window,16384);assert.equal(hard.outputCap,2048);
+  assert.equal(hard.autoEnabled,false);assert.equal(hard.compactorAvailable,true);
+  assert.ok(events.some(e=>e.event==='pressure-compaction'&&(e.nativeProgress||e.sharedProgress)));
+  assert.ok(events.some(e=>e.event==='request-retry'&&e.error==='CONTEXT_WINDOW_EXCEEDED'));
+  const last=adapter.calls.at(-1);
+  assert.equal(snapshots(last.messages).length,1);
+  assert.match(JSON.stringify(snapshots(last.messages)),/Synthetic recovered shared history/);
+  assert.ok(last.messages.some(m=>m.content.some(b=>b.type==='text'&&b.text.includes('Current fictional question must survive.'))));
+  assert.ok(requestStats(last).estimatedInput+last.maxTokens+256<=16384);
+  assert.ok(agent.session.snapshotEvents().some(e=>e.type==='user/message'&&e.data.content.some(b=>b.type==='text'&&b.text.includes('Synthetic earlier turn 1'))));
+  assert.ok(agent.session.snapshotEvents().some(e=>e.type==='tool/result'),'durable tool results survive');
 });

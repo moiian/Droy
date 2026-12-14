@@ -1,4 +1,4 @@
-import { createContextTrace, installPlannerAdmission, historyBudget, smallWindowControls, requestStats, hardPressure, chatReplyReceipt, replyImageIds } from './context-pressure.mjs';
+import { createContextTrace, installPlannerAdmission, historyBudget, smallWindowControls, requestStats, hardPressure, chatReplyReceipt, replyImageIds ,textEstimate} from './context-pressure.mjs';
 import { companionReplyText } from './reply-text.mjs';
 import { inputBatchDelay } from './input-timing.mjs';
 import { buildProactiveContext,proactiveDecisionPrompt,parseProactiveDecision,proactiveNextCheckAt } from './proactive-policy.mjs';
@@ -365,8 +365,9 @@ export class CompanionRuntime {
   prepareCompanionCall(model,signal,kind) {
     return this.ctx.llm.prepareCall(model,signal,(controls,info)=>smallWindowControls(controls,info,kind));
   }
-  async context(id,owner,signal=this.lifetime.signal) {
-    const profile = await this.store.getProfile(id),maxContextTokens=await this.contextBudget(id,signal);
+  async context(id,owner,signal=this.lifetime.signal,historyLimit) {
+    const profile = await this.store.getProfile(id),budget=await this.contextBudget(id,signal);
+    const maxContextTokens=historyLimit===undefined?budget:Math.min(budget??historyLimit,historyLimit);
     const page=await this.learner.contextMessages(id,{signal,maxContextTokens,protectedIds:this.state(id).inFlightIds});
     const state=page.state;
     const excluded = new Set(state.forgottenMessageIds ?? []);
@@ -478,6 +479,11 @@ export class CompanionRuntime {
       if(!agent.ctx.tools.get('web_search'))applyWebSearchTool(agent.ctx,8,4,60000,true);
       if(!agent.ctx.tools.get('web_fetch'))applyWebFetchTool(agent.ctx,30000,200000);
     }
+    // DSH refreshContext reads registered providers on every request retry;
+    // waterfall-only contributions otherwise keep the old accepted snapshot.
+    let sharedText='';
+    const sharedName='droy:shared-conversation';
+    agent.ctx.systemPrompt.context({name:sharedName,order:1000,interpolate:false,text:()=>sharedText});
     agent.ctx.on('system-prompt/assemble',async (_assembly,context,next) => {
       const inputRevision=this.state(owner.companionId).revision;
       const assembly = await next();
@@ -489,8 +495,9 @@ export class CompanionRuntime {
       const availableTools=[...COMPANION_TOOLS].filter(name=>owner.kind!=='work'||!CHAT_ONLY_TOOLS.has(name));
       assembly.sections.push({name:'droy:companion-planner',text:buildPlannerPrompt({profile,locale,kind:owner.kind,
         options:this.options.maibot,availableTools}),interpolate:false});
-      assembly.contexts = assembly.contexts.filter(item=>item.name !== 'droy:current-companion');
-      assembly.contexts.push({name:'droy:shared-conversation',text:JSON.stringify(await this.context(owner.companionId,owner,context.signal)),interpolate:false});
+      sharedText=JSON.stringify(await this.context(owner.companionId,owner,context.signal));
+      assembly.contexts = assembly.contexts.filter(item=>item.name !== 'droy:current-companion'&&item.name!==sharedName);
+      assembly.contexts.push({name:sharedName,text:sharedText,interpolate:false});
       const descriptions={companion_reply:'replyDescription',companion_wait:'waitDescription',companion_quiet:'stopDescription',
         companion_work:'workDescription',companion_recall:'recallDescription',companion_remember:'rememberDescription',companion_forget:'forgetDescription',
         companion_attachment:'attachmentDescription',companion_stickers:'stickersDescription',companion_emoji:'emojiDescription',
@@ -501,7 +508,23 @@ export class CompanionRuntime {
         ...(['companion_reply','companion_emoji'].includes(tool.name)?{parameters:replyParameters(tool.parameters,locale)}:{})}));
       return assembly;
     },{prepend:true});
-    this.plannerAdmission?.attach(agent);
+    this.plannerAdmission?.attach(agent,async({signal,maxContextTokens})=>{
+      const id=owner.companionId,inputRevision=this.plannerRevisions.get(agent);
+      if(inputRevision!==this.state(id).revision)return false;
+      const previousSources=this.contextSources.get(owner.sessionId);
+      let accepted=false;
+      try{
+        const rebuilt=JSON.stringify(await this.context(id,owner,signal,maxContextTokens));
+        signal?.throwIfAborted();
+        if(inputRevision!==this.state(id).revision||textEstimate(rebuilt)>=textEstimate(sharedText)-64)return false;
+        sharedText=rebuilt;accepted=true;return true;
+      }finally{
+        if(!accepted){
+          if(previousSources)this.contextSources.set(owner.sessionId,previousSources);
+          else this.contextSources.delete(owner.sessionId);
+        }
+      }
+    });
     agent.ctx.on('agent/request',async (payload,next) => {
       const resolved = await next(),route = this.routes.get(agent);
       const {reasoningEffort:_previous,maxTokens:_previousCap,...request} = resolved;
