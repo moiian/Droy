@@ -37,6 +37,10 @@ const {runProfile}=await import(new URL('../../generated/dsh/node_modules/@deeps
 const {createLaunchEnvironmentSnapshot}=await import(new URL('../../generated/dsh/node_modules/@deepseek-ai/dsh-launch-environment/lib/index.js',import.meta.url));
 const { mobilePackageManager }=await import(new URL('../../generated/dsh/mobile/package-manager.mjs',import.meta.url));
 const {ctx,shutdown}=await runProfile({profile:'mobile',patchFiles:[],args:['--no-open'],packageManager:mobilePackageManager(),environment:createLaunchEnvironmentSnapshot([{source:'process',values:process.env}])});
+// DSH's fatal handler abbreviates errors. Keep monitoring through assertions
+// and shutdown, not just the asynchronous create call.
+const reportFatal=error=>console.error('PROFILE_SMOKE_FATAL_STACK',error?.stack??String(error));
+process.on('uncaughtExceptionMonitor',reportFatal);
 try {
  const tools=ctx.tools.schemas().map(x=>x.name).sort();
  for(const tool of toolDefinitions)assert.ok(tools.includes(tool.name),tool.name);
@@ -164,24 +168,24 @@ try {
  // Standard preset, using its own creation/decorating path.
  const companions=ctx.get('droyCompanions'),companionId=initialCompanions[0].id;
  await companions.store.updateProfile(companionId,{model:{provider:'fixture',model:'fixture'},settings:{memoryEnabled:false,proactiveEnabled:false}});
- // Preserve the real error stack before shutdown or DSH's fatal handler
- // abbreviates it. This smoke uses a synthetic home and no real user data.
- const reportFatal=(error)=>console.error('COMPANION_SMOKE_FATAL_STACK',error?.stack??String(error));
- process.on('uncaughtExceptionMonitor',reportFatal);
- let companionAgent;
- try {
-   console.log('COMPANION_SMOKE_STAGE create');
-   companionAgent=await companions.agent(companionId);
-   console.log('COMPANION_SMOKE_STAGE created');
- } catch(error) {
-   reportFatal(error);
-   throw error;
- } finally {process.off('uncaughtExceptionMonitor',reportFatal);}
+ console.log('COMPANION_SMOKE_STAGE create');
+ const companionAgent=await companions.agent(companionId);
+ console.log('COMPANION_SMOKE_STAGE created');
  assert.equal(ctx.agentPresets.composedPreset(companionAgent.ctx),'standard','low-level companion creation must actually mount Standard');
+ console.log('COMPANION_SMOKE_STAGE bound');
  const {resolvePlannerCompactor}=await import(new URL('../../generated/dsh/mobile/companions/context-pressure.mjs',import.meta.url));
  const companionEngine=resolvePlannerCompactor(companions.ctx,companionAgent);
  assert.ok(companionEngine,'owned companion resolves its actual preset compactor from the production host scope');
- assert.equal(companionEngine,ctx.agentPresets.serviceFor(companionAgent,'compaction'));
+ // Cordis rebinds tracked services to the caller via a new proxy on each
+ // access. Compare the underlying service identity, not proxy identity.
+ // Assert on a boolean so Node's failure formatter never inspects a Context
+ // proxy (which would itself attempt undeclared property accesses).
+ const nativeEngine=ctx.agentPresets.serviceFor(companionAgent,'compaction');
+ const original=Symbol.for('cordis.original');
+ assert.ok(nativeEngine,'Standard must own the native compactor');
+ assert.equal((companionEngine[original]??companionEngine)===(nativeEngine[original]??nativeEngine),true,
+   'resolved compactor must be the actual retained Standard engine');
+ console.log('COMPANION_SMOKE_STAGE same-engine');
  assert.equal(companionEngine.config.auto,true);
  assert.equal(companionEngine.config.headroomTokens,4096);
  assert.equal(companionEngine.config.maxTokens,1024);
@@ -242,4 +246,8 @@ try {
  await ctx.workspaceRegistry.delete(initial[0].id);
  assert.equal(await ctx.workspaceRegistry.initializeDefault(async()=>{throw new Error('Deleted default must not recreate');}),undefined);
  console.log('PASS: standard and creator modes with Android prompt assembly, default space, plugin/automation/skill/terminal services, full client roster, HTTP guard and persisted settings');
-} finally {await shutdown.shutdown(0);nativeBridge.closeAllConnections();await new Promise(resolve=>nativeBridge.close(resolve));await rm(home,{recursive:true,force:true});}
+} catch(error) {reportFatal(error);throw error;} finally {
+ try {await shutdown.shutdown(0);nativeBridge.closeAllConnections();await new Promise(resolve=>nativeBridge.close(resolve));await rm(home,{recursive:true,force:true});}
+ catch(error){reportFatal(error);throw error;}
+ finally {process.off('uncaughtExceptionMonitor',reportFatal);}
+}
