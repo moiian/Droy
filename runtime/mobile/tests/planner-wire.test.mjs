@@ -39,7 +39,7 @@ class FixtureAdapter extends LlmAdapter {
     yield {type:'finish',reason:{kind:'stop'}};
   }
 }
-async function fixture(t,{window=16384,auto=false,tool=false,admission=false,visual=false}={}){
+async function fixture(t,{window=16384,auto=false,tool=false,admission=false,visual=false,maxTokens=2048}={}){
   const ctx=new Context();
   t.after(()=>ctx.fiber.dispose());
   await ctx.plugin(Llm);
@@ -54,7 +54,7 @@ async function fixture(t,{window=16384,auto=false,tool=false,admission=false,vis
   await ctx.plugin(Compaction,{auto,headroomTokens:4096,maxTokens:1024});
   if(visual)await ctx.plugin(imageOffload);
   await ctx.plugin(AgentLoop,{agents:[]});
-  const agent=await ctx.agentLoop.create('fixture-loop-'+window,{provider:'fixture',model:'fixture',maxTokens:2048},{});
+  const agent=await ctx.agentLoop.create('fixture-loop-'+window,{provider:'fixture',model:'fixture',maxTokens},{});
   let messages=1;
   const preStepPressure=[];
   let snapshotText='';
@@ -174,4 +174,18 @@ test('local context trace is opt-in and emits only fixed diagnostic fields',asyn
   const [start,end]=raw.trim().split('\n').map(JSON.parse);
   assert.equal(start.outputCap,2048);assert.equal(end.inputTokens,123);assert.equal(end.error,'unknown');
   assert.equal(start.session,end.session);assert.equal(start.request,end.request);
+});
+
+test('admitted long Chinese turns compact and continue with a new native image',async t=>{
+  const {adapter,send}=await fixture(t,{window:16384,auto:true,admission:true,visual:true});
+  for(let i=1;i<=10;i++)await send('合成历史蓝色自行车。'.repeat(150),i);
+  assert.ok(adapter.summaries.length>0);
+  await send('Synthetic current image question.',11,'','completed',[testImage('after-long-chat')]);
+  assert.ok(adapter.calls.at(-1).messages.some(m=>m.content.some(b=>b.type==='image'&&b.attachment.name==='after-long-chat'&&!b.offloaded)));
+  for(const call of adapter.calls)assert.ok(requestStats(call).estimatedInput+call.maxTokens+256<=16384);
+});
+test('32K Planner actually dispatches configured 4096 output',async t=>{
+  const {adapter,send}=await fixture(t,{window:32768,auto:true,admission:true,maxTokens:4096});
+  await send('Synthetic long-form request.',1);
+  assert.equal(adapter.calls.at(-1).maxTokens,4096);
 });

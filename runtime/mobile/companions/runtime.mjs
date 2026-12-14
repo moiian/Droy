@@ -367,7 +367,7 @@ export class CompanionRuntime {
   }
   async context(id,owner,signal=this.lifetime.signal) {
     const profile = await this.store.getProfile(id),maxContextTokens=await this.contextBudget(id,signal);
-    const page=await this.learner.contextMessages(id,{signal,maxContextTokens});
+    const page=await this.learner.contextMessages(id,{signal,maxContextTokens,protectedIds:this.state(id).inFlightIds});
     const state=page.state;
     const excluded = new Set(state.forgottenMessageIds ?? []);
     const messages = page.messages.filter(item=>!excluded.has(item.id) && item.status !== 'failed');
@@ -400,7 +400,7 @@ export class CompanionRuntime {
     }
     return result;
   }
-  async generate(profile,system,input,{signal,onDelta,messages,preparedCall,kind='unknown',sessionId=profile.chatSessionId ?? 'companion:'+profile.id} = {}) {
+  async generate(profile,system,input,{signal,onDelta,messages,preparedCall,onTruncated,kind='unknown',sessionId=profile.chatSessionId ?? 'companion:'+profile.id} = {}) {
     signal=signal?AbortSignal.any([signal,this.lifetime.signal]):this.lifetime.signal;
     signal.throwIfAborted();
     const model=preparedCall?.config??(await this.profileForUse(profile.id)).model;
@@ -425,6 +425,7 @@ export class CompanionRuntime {
       signal?.throwIfAborted();
       if (chunk.type === 'text-delta') { text += chunk.text; await onDelta?.(chunk.text); }
       if (chunk.type === 'finish') {
+        if(chunk.reason?.kind==='max-tokens'&&onTruncated&&text.trim()){onTruncated();completed=true;continue;}
         if (chunk.reason?.kind !== 'stop') fail(chunk.reason?.kind === 'aborted' ? 'COMPANION_CANCELLED' : chunk.reason?.kind==='max-tokens'?'COMPANION_MODEL_MAX_TOKENS':chunk.reason?.failure?.code==='CONTEXT_WINDOW_EXCEEDED'?'COMPANION_CONTEXT_WINDOW_EXCEEDED':'COMPANION_MODEL_FAILED');
         completed = true;
       }
@@ -541,7 +542,7 @@ export class CompanionRuntime {
     },async(args,exec)=>{
       const proactive=!!this.state(owner.companionId).proactiveIntent;
       const result = await this.reply(owner,args,exec.signal);
-      if(owner.kind==='work'||proactive)exec.concludeTurn();
+      if(owner.kind==='work'||proactive||result.truncated)exec.concludeTurn();
       return result;
     });
     register('companion_wait','waitDescription',{seconds:{type:'number',required:true}},(args,exec)=>this.wait(owner,args,exec.signal));
@@ -766,8 +767,11 @@ export class CompanionRuntime {
     }
     const request=buildReplyerRequest({profile,locale,context,args,expressions:expressions.prompt,kind:owner.kind,
       options:{...options,enableVisualMessage:visual,stickerCatalog:this.catalog()}});
-    const text=companionReplyText(await this.generate(profile,request.system,null,{messages:request.messages.map(item=>({...item,
-      content:typeof item.content==='string'?[{type:'text',text:item.content}]:item.content})),signal:combined,sessionId:owner.sessionId,preparedCall,kind:'replyer'}));
+    let truncated=false;
+    let text=companionReplyText(await this.generate(profile,request.system,null,{messages:request.messages.map(item=>({...item,
+      content:typeof item.content==='string'?[{type:'text',text:item.content}]:item.content})),signal:combined,sessionId:owner.sessionId,preparedCall,kind:'replyer',
+      onTruncated:owner.kind==='chat'?()=>{truncated=true;}:undefined}));
+    if(truncated)text=text.trimEnd()+(locale==='en'?'\n\n[Output limit reached. You can ask me to continue.]':'\n\n（本次回复已达到输出上限，可让我继续。）');
     combined.throwIfAborted();
     if (owner.kind === 'work') {
       state.workResults ??= new Map(); state.workResults.set(owner.sessionId,text);
@@ -799,7 +803,7 @@ export class CompanionRuntime {
     }}),ids=delivered.messageIds;
     if(delivered.suppressed){state.phase='idle';this.emit(id,'status');return {delivered:false,reason:delivered.reason??'proactive_no_longer_appropriate'};}
     const notification=delivered.notification;
-    return {delivered:true,messageIds:ids,text,parts:draft.parts.filter(part=>ids.includes(part.id)).map(part=>({messageId:part.id,type:part.type,text:part.text,
+    return {delivered:true,messageIds:ids,text,...(truncated?{truncated:true}:{}),parts:draft.parts.filter(part=>ids.includes(part.id)).map(part=>({messageId:part.id,type:part.type,text:part.text,
       ...(part.stickerId?{stickerId:part.stickerId}:{})})),notification};
     } finally {if(owner.kind==='work')this.state(owner.companionId).workReplyAborts.delete(owner.sessionId);finish();}
   }

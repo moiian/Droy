@@ -1826,3 +1826,14 @@ test('chat reply tool renders only one receipt while real long Chinese reply rem
   assert.ok(JSON.stringify(rendered).includes(result.messageIds[0]));
   assert.equal((await f.store.getMessage('kaka',result.messageIds[0])).text,body);
 });
+
+test('nonempty chat reply at max tokens is delivered once with an explicit continuation marker',async t=>{
+  const f=await fixture(t,{stream:async function*(){yield {type:'text-delta',text:'Synthetic partial reply.'};yield {type:'finish',reason:{kind:'max-tokens'}};}});
+  await f.store.appendMessage('kaka',{id:'truncated-source',role:'user',text:'Synthetic long request'});
+  const agent=await f.runtime.agent('kaka'),tool=f.ctx.tools.get('companion_reply',agent);
+  let concluded=false;
+  const result=await tool.execute({msg_id:'truncated-source',reply_reference:'Synthetic answer'}, {agent,concludeTurn(){concluded=true;}});
+  assert.equal(result.truncated,true);assert.equal(concluded,true);
+  assert.match(result.text,/Output limit reached/);
+  assert.equal((await f.store.getMessage('kaka',result.messageIds[0])).text,result.text);
+});
