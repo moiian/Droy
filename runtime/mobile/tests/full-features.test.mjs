@@ -199,7 +199,7 @@ test('restored mobile DSH executes schedule, goal, plan and manual-compaction fl
     assert.equal(compaction.config.retainRatio, 0.16);
     assert.equal(compaction.config.retainTokens, undefined);
     assert.equal(compaction.config.headroomTokens, 4096);
-    assert.equal(compaction.config.maxTokens, 1024);
+    assert.equal(compaction.config.maxTokens, 2048);
     assert.equal(compaction.config.compactionRetries, 1);
     assert.equal(compaction.config.auto, true);
     assert.equal(compaction.config.maxOverflowRetries, 1);
