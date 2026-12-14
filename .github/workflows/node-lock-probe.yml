@@ -1,0 +1,41 @@
+name: Node lock recovery probe
+on:
+  push:
+    branches: [dev/node-lock-recovery]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check old locked package against official mirrors and generate candidate
+        run: |
+          python3 - <<'PY'
+          import importlib.util, json, pathlib, urllib.request, urllib.parse, hashlib
+          spec=importlib.util.spec_from_file_location("prepare", "tools/prepare_android_node.py")
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          old=json.loads(pathlib.Path("runtime/node-runtime.lock.json").read_text())
+          missing=next(p for p in old["packages"] if p["name"]=="ca-certificates")
+          tail=missing["url"].removeprefix(mod.REPOSITORY)
+          for root in [mod.REPOSITORY, "https://packages-cf.termux.dev/apt/termux-main/", "https://mirror.csclub.uwaterloo.ca/termux/termux-main/", "https://mirror.iscas.ac.cn/termux/apt/termux-main/"]:
+              try:
+                  data=urllib.request.urlopen(root+urllib.parse.quote(tail,safe="/"), timeout=12).read()
+                  print("OLD_LOCK", root, "sha256_match", hashlib.sha256(data).hexdigest()==missing["sha256"], flush=True)
+              except Exception as e:
+                  print("OLD_LOCK",root,str(e),flush=True)
+          candidate=pathlib.Path("/tmp/node-runtime-candidate.json")
+          new=mod.update_lock(candidate)
+          mod.read_lock(candidate)
+          print("CANDIDATE_JSON_BEGIN",flush=True)
+          print(json.dumps(new,separators=(",",":")),flush=True)
+          print("CANDIDATE_JSON_END",flush=True)
+          old_by_name={p["name"]:p["version"] for p in old["packages"]}
+          for p in new["packages"]:
+              if old_by_name.get(p["name"])!=p["version"]:
+                  print("VERSION_CHANGE",p["name"],old_by_name.get(p["name"]),p["version"],flush=True)
+          PY
