@@ -9,7 +9,7 @@
     "ripgrep"
   ],
   "index_url": "https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages.gz",
-  "index_sha256": "89288cc43c26f53d6549deffcc35a49d6f8c85135c8327f0408958357959bf87",
+  "index_sha256": "0dbfc0f0ed98d3febecd90866491bc3e39e109bf8689528a0874b662151f461b",
   "patchelf_version": "patchelf 0.19.2",
   "packages": [
     {
@@ -519,11 +519,11 @@
     },
     {
       "name": "pcre2",
-      "version": "10.49",
+      "version": "10.50",
       "architecture": "aarch64",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/pcre2/pcre2_10.49_aarch64.deb",
-      "sha256": "c27995e5f52b8ecc9b8b3e662eb08e49f82a18bfd3f34343936acc7b23964724",
-      "size": 1001320,
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/pcre2/pcre2_10.50_aarch64.deb",
+      "sha256": "969ac071b689f7b18aff3443270be8ad87d10c55378de7d0acae86399fb292ee",
+      "size": 1096116,
       "depends": "",
       "resolved_dependencies": [],
       "homepage": "https://pcre2project.github.io/pcre2/"
@@ -784,7 +784,7 @@
     {
       "package": "pcre2",
       "filename": "LICENSE.upstream",
-      "url": "https://raw.githubusercontent.com/PCRE2Project/pcre2/pcre2-10.49/LICENCE.md",
+      "url": "https://raw.githubusercontent.com/PCRE2Project/pcre2/pcre2-10.50/LICENCE.md",
       "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811"
     }
   ]
