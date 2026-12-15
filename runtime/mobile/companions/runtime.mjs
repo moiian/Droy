@@ -32,6 +32,9 @@ export const COMPANION_TOOLS = new Set(['web_search','web_fetch','companion_repl
   'companion_stickers','companion_emoji','companion_sticker_search','companion_sticker_download']);
 const CHAT_ONLY_TOOLS=new Set(['companion_wait','companion_quiet','companion_work','companion_stickers','companion_emoji',
   'companion_sticker_search','companion_sticker_download']);
+const legacyStepError=error=>error?.name==='SessionPersistenceCorruptionError'
+  &&error.cause?.name==='SessionFormatError'
+  &&error.cause.message==='system/message does not match an open turn and step';
 const executionObservers=['cancel','markRead','syncReadNotifications','deliverNotifications'];
 function replyParameters(parameters,locale) {
   const descriptions=replyToolDescriptions(locale),result=structuredClone(parameters);
@@ -159,7 +162,7 @@ export class CompanionRuntime {
   }
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   state(id) {
-    if (!this.states.has(id)) this.states.set(id,{phase:'idle',revision:0,pending:[],admitted:new Set(),delivered:0,
+    if (!this.states.has(id)) this.states.set(id,{phase:'idle',revision:0,pending:[],admitted:new Set(),inboxBatches:new Map(),delivered:0,
       chatOperations:new Set(),chatObservedIdle:new WeakSet(),chatIdleObservers:new Map(),chatCancelRequested:false,chatCancelRevision:0,
       workTasks:new Map(),workIdleObservers:new Map(),workReplyAborts:new Map(),stopPending:false,stopUnconfirmed:false});
     return this.states.get(id);
@@ -435,11 +438,22 @@ export class CompanionRuntime {
     if (!completed || !text.trim()) fail('COMPANION_MODEL_FAILED');
     return text;
   }
-  async agent(id,{kind='chat',sessionId,taskId} = {}) {
+  async startup(id,stage,operation,existing=false) {
+    try {
+      const result=await operation();
+      this.contextTrace.emit('startup',id,{stage,existing,pending:this.state(id).pending.length});
+      return result;
+    } catch(error) {
+      this.contextTrace.emit('startup',id,{stage,existing,pending:this.state(id).pending.length,
+        error:legacyStepError(error)?'LEGACY_STEP':error?.code??error?.name??'unknown'});
+      throw error;
+    }
+  }
+  async agent(id,{kind='chat',sessionId,taskId,dispatchInputs} = {}) {
     const finish=kind==='chat'?this.beginChat(id):()=>{};
     try {
     if(this.closed)fail('COMPANION_CLOSED');
-    let profile = await this.profileForUse(id);
+    let profile = await this.startup(id,'profile',()=>this.profileForUse(id));
     if (!profile.model) fail('COMPANION_MODEL_REQUIRED');
     const key = kind === 'chat' ? id : sessionId ?? randomUUID();
     if (this.live.has(key)) {
@@ -449,9 +463,11 @@ export class CompanionRuntime {
     }
     if (this.handles.has(key)) return (await this.handles.get(key)).agent;
     const opening = (async () => {
-      await this.prepareWorkspace(id);profile=await this.profileForUse(id);
+      const revision=this.state(id).chatCancelRevision;
+      await this.startup(id,'workspace',()=>this.prepareWorkspace(id));
+      profile=await this.startup(id,'profile',()=>this.profileForUse(id));
       if(profile.model.reasoningEffort&&typeof this.ctx.llm.resolveModelInfo==='function'){
-        const info=await this.ctx.llm.resolveModelInfo(profile.model.provider,profile.model.model,this.lifetime.signal);
+        const info=await this.startup(id,'resolve',()=>this.ctx.llm.resolveModelInfo(profile.model.provider,profile.model.model,this.lifetime.signal));
         if(!info.reasoning?.efforts?.some(e=>e.id===profile.model.reasoningEffort))delete profile.model.reasoningEffort;
       }
       const existing = kind === 'chat' ? profile.chatSessionId : this.owners.has(sessionId) ? sessionId : null;
@@ -460,12 +476,34 @@ export class CompanionRuntime {
         this.owners.set(agent.id,{...owner,sessionId:agent.id});
         await this.decorate(agent,{...owner,sessionId:agent.id});
       };
-      const handle = existing
-        ? await this.ctx.agents.resume({resumeSessionId:existing,agentOptions:profile.model,setup})
-        : await this.ctx.agents.create({sessionId:sessionId ?? randomUUID(),agentOptions:profile.model,
-          meta:{cwd:join(this.directory,id,kind === 'chat' ? 'chat' : 'work'),agentPreset:'standard'},setup});
-      await this.store.bindSession(id,{sessionId:handle.agent.id,kind,workspaceId:profile.workspaceId,taskId:taskId ?? null});
-      if (kind === 'work') await this.ctx.workspaceRegistry.get(profile.workspaceId).attachSession(handle.agent.id);
+      const create=()=>this.startup(id,'create',()=>this.ctx.agents.create({sessionId:sessionId ?? randomUUID(),agentOptions:profile.model,
+        meta:{cwd:join(this.directory,id,kind === 'chat' ? 'chat' : 'work'),agentPreset:'standard'},setup}));
+      let handle;
+      if(!existing)handle=await create();
+      else {
+        try {
+          handle=await this.startup(id,'resume',()=>this.ctx.agents.resume({resumeSessionId:existing,agentOptions:profile.model,setup}),true);
+        } catch(error) {
+          // Old builds wrote snapshot replacements before step/start. Only
+          // rebind a settled chat with a fresh user batch, never replay tools.
+          if(!legacyStepError(error)||kind!=='chat'||!dispatchInputs?.length||dispatchInputs.some(m=>m.role!=='user'))throw error;
+          const saved=await this.store.getState(id),binding=await this.store.sessionOwner(existing);
+          const current=await this.store.getProfile(id),state=this.state(id);
+          if(binding?.kind!=='chat'||binding.companionId!==id||binding.workspaceId!==profile.workspaceId||
+            current.chatSessionId!==existing||saved.chatNeedsReset||saved.replyDraft||saved.pendingIntent||saved.waitingUntil||
+            state.workTasks.size||state.stopPending||state.chatCancelRequested||revision!==state.chatCancelRevision||this.closed)throw error;
+          handle=await create();
+        }
+      }
+      try {
+        if(this.closed||kind==='chat'&&revision!==this.state(id).chatCancelRevision)fail('COMPANION_CANCELLED');
+        await this.startup(id,'bind',()=>this.store.bindSession(id,{sessionId:handle.agent.id,kind,workspaceId:profile.workspaceId,taskId:taskId ?? null}),!!existing);
+        if (kind === 'work') await this.ctx.workspaceRegistry.get(profile.workspaceId).attachSession(handle.agent.id);
+      } catch(error) {
+        if(!existing||handle.agent.id!==existing)this.owners.delete(handle.agent.id);
+        await handle.dispose();
+        throw error;
+      }
       this.live.set(key,handle.agent);
       if(kind==='chat')this.observeChatIdle(id,handle.agent);
       else this.observeWorkIdle(id,handle.agent);
@@ -475,13 +513,30 @@ export class CompanionRuntime {
     try { return (await opening).agent; } catch (error) { this.handles.delete(key); throw error; }
     } finally {finish();}
   }
+  inboxPendingIds(id,agent) {
+    const state=this.state(id),ids=new Set();
+    if(!state.inboxBatches?.size)return ids;
+    if(!agent?.inbox||typeof agent.inbox.locate!=='function'){state.inboxBatches.clear();return ids;}
+    for(const [inboxId,batch] of [...state.inboxBatches]) {
+      if(agent.inbox.locate(inboxId)){for(const source of batch)ids.add(source);}
+      else state.inboxBatches.delete(inboxId);
+    }
+    return ids;
+  }
   async decorate(agent,owner) {
     if (this.decorated.has(agent)) return;
     // agents.create/resume is the low-level factory: meta.agentPreset is
     // persisted identity, not composition. The API session controller mounts
     // the preset in setup; owned companions bypass that controller.
     const presets=this.ctx.get('agentPresets');
-    if(presets&&!presets.composedPreset(agent.ctx))await presets.mount(agent.ctx,'standard');
+    if(presets&&!presets.composedPreset(agent.ctx))await this.startup(owner.companionId,'mount',()=>presets.mount(agent.ctx,'standard'));
+    if(owner.kind==='chat')agent.ctx.on('agent/inbox/claimed',({agent:claimedAgent,message:claimed})=>{
+      if(claimedAgent!==agent)return;
+      const state=this.state(owner.companionId),batch=state.inboxBatches?.get(claimed?.id);
+      if(!batch)return;
+      state.inboxBatches.delete(claimed.id);
+      state.inFlightIds=[...new Set([...(state.inFlightIds??[]),...batch])];
+    });
     agent.ctx.tools.restrict({allow:agent.ctx.tools.schemas().filter(tool=>['web_search','web_fetch'].includes(tool.name)).map(tool=>tool.name)});
     agent.ctx.tools.guard(exec => COMPANION_TOOLS.has(exec.name)&&!(owner.kind==='work'&&CHAT_ONLY_TOOLS.has(exec.name))
       ? undefined : 'COMPANION_TOOL_NOT_ALLOWED');
@@ -741,6 +796,9 @@ export class CompanionRuntime {
     if(state.replyDraft)return await this.recoverReply(id);
     this.state(id).pending=await this.activePending(id,[...(state.pendingMessageIds??[]),...(await this.store.pendingMessages(id)).map(item=>item.id)]);
     return await this.flush(id);
+    } catch(error) {
+      if(!this.state(id).stopPending&&!this.state(id).chatCancelRequested)this.report(id,error);
+      throw error;
     } finally {finish();}
   }
   async activePending(id,messageIds) {
@@ -759,14 +817,15 @@ export class CompanionRuntime {
     try {
     this.state(id).batchStartedAt=null;clearTimeout(this.state(id).timer);
     this.contextTrace.emit('flush',id,{pending:this.state(id).pending.length,chatQuiet:this.chatExecution(id).quiescent,globalQuiet:this.execution(id).quiescent});
-    const state=this.state(id),pending=await this.activePending(id,state.pending.splice(0).map(item=>item.id));
+    const state=this.state(id),pending=await this.startup(id,'activePending',()=>this.activePending(id,state.pending.splice(0).map(item=>item.id)));
     if(cancelRevision!==state.chatCancelRevision)return;
     if (!pending.length || this.closed) {if(!this.closed){state.phase='idle';this.emit(id,'status');}return;}
     let agent;
     // Pending inputs are already durable. Do not leave an unscheduled
     // in-memory batch blocking chat quiescence after startup fails.
-    try {agent=await this.agent(id);}catch(error){
+    try {agent=await this.startup(id,'agent',()=>this.agent(id,{dispatchInputs:pending}));}catch(error){
       if(cancelRevision===state.chatCancelRevision&&state.pending.length)state.pending.unshift(...pending);
+      if(error?.code==='COMPANION_CANCELLED'&&(this.closed||cancelRevision!==state.chatCancelRevision))return;
       throw error;
     }
     if(this.closed||cancelRevision!==state.chatCancelRevision)return;
@@ -777,13 +836,18 @@ export class CompanionRuntime {
         ...(taskResults.length?{internalTaskResults:taskResults}:{})})},
       ...pending.flatMap(item=>(item.attachments??[]).filter(upload=>upload.mediaType?.startsWith('image/')).map(upload=>({type:'image',attachment:upload.ref}))),
     ]});
-    await this.store.updateState(id,{chatNeedsReset:true});
+    await this.startup(id,'updateState',()=>this.store.updateState(id,{chatNeedsReset:true}));
     if(this.closed||cancelRevision!==state.chatCancelRevision)return;
-    state.turnAction=null;
-    state.receipt=null;
+    const running=agent.status==='running',batchIds=pending.map(item=>item.id);
+    if(!running){state.turnAction=null;state.receipt=null;}
     this.contextTrace.emit('dispatch',agent.id,{pending:pending.length});
-    state.inFlightIds=[...new Set([...(state.inFlightIds??[]),...pending.map(item=>item.id)])];
-    if (agent.status === 'running') agent.steer(input); else agent.followup(input);
+    if(running&&agent.inbox&&typeof agent.inbox.locate==='function') {
+      state.inboxBatches.set(input.id,batchIds);
+      agent.steer(input);
+    } else {
+      state.inFlightIds=[...new Set([...(state.inFlightIds??[]),...batchIds])];
+      if (running) agent.steer(input); else agent.followup(input);
+    }
     } finally {this.state(id).dispatching--;finish();}
   }
   async reply(owner,args,signal) {
@@ -851,7 +915,7 @@ export class CompanionRuntime {
     }
     const draft=await prepareReply({store:this.store,companionId:id,sourceMessageIds:state.inFlightIds??[],parts,proactive:state.proactiveIntent});
     const delivered=await this.publish(id,draft,combined,{onCommitted:()=>{
-      state.delivered++;state.turnAction='reply';state.replyAbort=null;state.phase='idle';delete state.error;this.emit(id,'status');
+      state.delivered++;state.turnAction='reply';state.replyAbort=null;state.phase=state.pending.length?'thinking':'idle';delete state.error;this.emit(id,'status');
     }}),ids=delivered.messageIds;
     if(delivered.suppressed){state.phase='idle';this.emit(id,'status');return {delivered:false,reason:delivered.reason??'proactive_no_longer_appropriate'};}
     const notification=delivered.notification;
@@ -1155,24 +1219,32 @@ export class CompanionRuntime {
       return;
     }
     if(state.chatCancelRequested||state.stopPending)return;
-    if (!state.pending.length && state.phase !== 'waiting') { state.phase='idle'; this.emit(id,'status'); }
+    const agent=this.live.get(id)??this.restrictedAgents.get(owner.sessionId);
+    const completed=event.data?.reason?.kind==='completed',aborted=isAborted(event.data?.reason);
+    const receipt=state.receipt,inputs=[...(state.inFlightIds??[])];
+    state.receipt=null;state.turnAction=null;
+    const pendingBefore=state.pending.map(item=>item.id),inboxIdsBefore=this.inboxPendingIds(id,agent);
+    const hasInboxBefore=Boolean(agent?.inbox?.hasPending)||inboxIdsBefore.size>0;
+    if (!state.pending.length && !hasInboxBefore && state.phase !== 'waiting') { state.phase='idle'; this.emit(id,'status'); }
     if(state.resetAfterTurn) {
-      state.resetAfterTurn=false;state.inFlightIds=[];await this.resetChat(id);
+      state.resetAfterTurn=false;state.inFlightIds=[];state.inboxBatches?.clear();await this.resetChat(id);
       state.pending=await this.activePending(id,(await this.store.pendingMessages(id)).map(item=>item.id));
       if(state.pending.length)state.timer=setTimeout(()=>this.flush(id).catch(error=>this.report(id,error)),this.options.debounceMs);
       return;
     }
     state.proactiveIntent=null;
-    const completed=event.data?.reason?.kind==='completed';
-    const receipt=state.receipt,inputs=state.inFlightIds??[];
-    state.receipt=null;
     const saved=await this.store.getState(id);
     const remaining=!completed||this.contextTrace.enabled()?await this.store.pendingMessages(id):[];
     if(state.chatCancelRequested||state.stopPending)return;
+    const inboxIdsNow=this.inboxPendingIds(id,agent),inputSet=new Set(inputs);
+    const accountedPending=new Set([...pendingBefore,...state.pending.map(item=>item.id),...inboxIdsBefore,...inboxIdsNow,
+      ...(state.inFlightIds??[]).filter(source=>!inputSet.has(source))]);
+    const allPendingAccounted=remaining.every(item=>accountedPending.has(item.id))
+      &&(saved.pendingMessageIds??[]).every(source=>accountedPending.has(source));
     // publishReply returns only after stable message IDs and completeInputs
     // have committed. A later Planner failure cannot undo that transaction.
-    const settled=!completed&&!isAborted(event.data?.reason)&&receipt?.count>0&&!saved.replyDraft
-      &&!remaining.length&&!saved.pendingMessageIds?.length&&!state.pending.length
+    const settled=!completed&&!aborted&&receipt?.count>0&&!saved.replyDraft
+      &&allPendingAccounted
       &&inputs.every(source=>receipt.sources.has(source))
       &&(await Promise.all(inputs.map(source=>this.store.getMessage(id,source)))).every(m=>m?.status==='sent');
     this.contextTrace.emit('delivery',owner.sessionId,{committed:receipt?.count??0,pending:remaining.length,
@@ -1185,8 +1257,33 @@ export class CompanionRuntime {
       state.inFlightIds=(state.inFlightIds??[]).filter(source=>!consumed.has(source));
       for(const messageId of consumed)state.admitted.delete(messageId);
       if(completed)await this.store.completeInputs(id,[...consumed]);
-      if(!state.inFlightIds.length&&!state.pending.length)await this.store.updateState(id,{chatNeedsReset:false});
-    } else if(!isAborted(event.data?.reason))this.report(id,{code:'COMPANION_MODEL_FAILED'});
+      if(!state.inFlightIds.length&&!state.pending.length&&!this.inboxPendingIds(id,agent).size&&!agent?.inbox?.hasPending)
+        await this.store.updateState(id,{chatNeedsReset:false});
+    } else if(!aborted)this.report(id,{code:'COMPANION_MODEL_FAILED'});
+    // When a turn ends in error, AgentLoop exits its driver without waking for
+    // unclaimed steered inputs. Wake them on a settled turn, or drop orphaned
+    // inbox copies on an unsettled failure so durable retry will not duplicate.
+    if(!completed&&!aborted&&agent?.inbox&&typeof agent.inbox.clear==='function') {
+      if(agent.status==='running'&&typeof agent.whenIdle==='function'
+        &&agent.session?.snapshotEvents?.().findLast(e=>e.type==='turn/start')?.data?.turn===event.data?.turn) {
+        await agent.whenIdle().catch(()=>{});
+      }
+      if(!this.closed&&!state.stopPending&&!state.chatCancelRequested&&agent.status==='idle'&&agent.inbox.hasPending) {
+        if(successful) {
+          const queued=[...(agent.inbox.nextStep??[]),...(agent.inbox.nextTurn??[])];
+          if(queued.length) {
+            agent.inbox.clear();
+            state.turnAction=null;state.receipt=null;state.phase='thinking';this.emit(id,'status');
+            for(const item of queued)agent.followup(item);
+          }
+        } else {
+          for(const inboxId of [...(state.inboxBatches?.keys()??[])]) {
+            agent.inbox.remove?.(inboxId);
+            state.inboxBatches.delete(inboxId);
+          }
+        }
+      }
+    }
     if(successful) {
       this.contextTrace.emit('learning-queued',owner.sessionId,{kind:'memory-learning'});
       const task=this.learn(id);this.background.add(task);
@@ -1451,7 +1548,7 @@ export class CompanionRuntime {
     const {memories:_memories,expectedRevision:_revision,expectedMemoryRevision:_memoryRevision,expectedPersonaRevision:_personaRevision,...publicIntent}=intent;
     const input=message(JSON.stringify({internalIntent:publicIntent,consideration:continuingWait?this.copy().waitResumed:this.copy().proactive}));
     live.chatCancelRequested=false;
-    if(agent.status==='running')agent.steer(input);else agent.followup(input);
+    if(agent.status==='running')agent.steer(input);else{live.turnAction=null;live.receipt=null;agent.followup(input);}
     } finally {finish();}
   }
   async invalidate(id,sourceIds,{reset=true,all=false,preserveMemorySources=false}={}) {
@@ -1483,6 +1580,10 @@ export class CompanionRuntime {
     const saved=await this.store.getState(id),pending=await this.activePending(id,saved.pendingMessageIds??[]),activeIds=new Set(pending.map(item=>item.id));
     this.state(id).pending=this.state(id).pending.filter(item=>activeIds.has(item.id));
     this.state(id).inFlightIds=(this.state(id).inFlightIds??[]).filter(messageId=>activeIds.has(messageId));
+    for(const [inboxId,batch] of [...(this.state(id).inboxBatches??[])]) {
+      const kept=batch.filter(messageId=>activeIds.has(messageId));
+      if(kept.length)this.state(id).inboxBatches.set(inboxId,kept);else this.state(id).inboxBatches.delete(inboxId);
+    }
     await this.store.updateState(id,{pendingMessageIds:pending.map(item=>item.id)});
     if(reset)await this.resetChat(id);
     return state;
@@ -1612,6 +1713,7 @@ export class CompanionRuntime {
     const finish=this.beginChat(id);
     try {
     this.state(id).waitAbort?.abort();
+    this.state(id).inboxBatches?.clear();this.state(id).receipt=null;
     const key=id,handle=this.handles.get(key);
     if (handle) { const resolved=await handle; resolved.agent.cancel({kind:'user'}); await resolved.dispose(); }
     this.live.delete(key); this.handles.delete(key);
@@ -1645,7 +1747,7 @@ export class CompanionRuntime {
       try {
       this.emit(id,'status');
       state.revision++;state.proactiveAbort?.abort();state.proactiveIntent=null;state.batchStartedAt=null;state.chatWaitScheduled=false;state.chatRecoveryScheduled=false;
-      clearTimeout(state.timer);clearTimeout(state.waitTimer);state.pending=[];state.inFlightIds=[];state.replyAbort?.abort();state.waitAbort?.abort();
+      clearTimeout(state.timer);clearTimeout(state.waitTimer);state.pending=[];state.inFlightIds=[];state.inboxBatches?.clear();state.receipt=null;state.replyAbort?.abort();state.waitAbort?.abort();
       this.maintenance.cancelRecovery('chat:'+id);this.maintenance.cancelRecovery('wait:'+id);
       this.maintenance.cancelProactive(id);clearTimeout(state.proactiveTimer);
       this.learningSignals.get(id)?.abort();
@@ -1719,7 +1821,7 @@ export class CompanionRuntime {
     if (this.closed) return;
     const state=this.state(id);
     if(!state.chatCancelRequested) {state.phase='error';state.error=error.code || error.message || 'COMPANION_MODEL_FAILED';this.emit(id,'status');}
-    this.ctx.logger.warn('COMPANION_RUNTIME_FAILED: '+(error.code || error.message));
+    this.ctx.logger.warn('COMPANION_RUNTIME_FAILED: '+(legacyStepError(error)?'LEGACY_STEP':'FAILED'));
   }
   async close() {
     if(this.closed)return;

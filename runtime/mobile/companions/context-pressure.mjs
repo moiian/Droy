@@ -199,10 +199,18 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
   });
   function attach(agent,refreshShared) {
     if(refreshShared)refreshers.set(agent,refreshShared);
+    // A proposed step can be rejected or skipped. JSONL replay requires
+    // every system/message replacement to be inside an actual open step.
     agent.ctx.on('agent/pre-step',async(payload,next)=>{
-      if(payload.agent===agent){
-        position(agent,payload.turn,payload.step);
-        const retiredInputs=retireFailedPlannerInputs(agent.session,payload);
+      if(payload.agent===agent)position(agent,payload.turn,payload.step).claimed=payload.messages;
+      return next();
+    },{prepend:true});
+    agent.ctx.on('agent/request',async(payload,next)=>{
+      const step=steps.get(agent);
+      if(payload.agent===agent&&step?.claimed&&step.turn===payload.turn&&step.step===payload.step){
+        const messages=step.claimed;
+        delete step.claimed;
+        const retiredInputs=retireFailedPlannerInputs(agent.session,{...payload,messages});
         if(retiredInputs)trace.emit('retry-input-dedup',agent.id,{turn:payload.turn,step:payload.step,retiredInputs});
         retirePlannerSnapshots(agent.session,payload);
       }

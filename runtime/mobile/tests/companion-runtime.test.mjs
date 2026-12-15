@@ -1973,3 +1973,133 @@ test('startup failure leaves durable input and a quiescent chat for explicit ret
   await f.runtime.retry(id);
   assert.deepEqual(f.runtime.state(id).inFlightIds,['cold-input']);
 });
+
+test('legacy session step corruption rebinds only for settled user retry and never masks generic or unsafe resume errors',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'seed-msg',text:'Seed synthetic message'});
+  await f.runtime.flush(id);
+  const firstAgent=await f.runtime.agent(id),priorId=firstAgent.id;
+  await f.runtime.reply(await f.store.sessionOwner(priorId),{intent:'Answer seed'});
+  firstAgent.status='idle';
+  await f.runtime.finishTurn(await f.store.sessionOwner(priorId),{data:{reason:{kind:'completed'}}});
+  f.runtime.live.delete(id);f.runtime.handles.delete(id);
+  await f.runtime.submit(id,{clientId:'retry-after-restart',text:'Fictional post-restart message'});
+  const legacyErr=()=>{const cause=Object.assign(new Error('system/message does not match an open turn and step'),{name:'SessionFormatError'});return Object.assign(new Error('corrupt',{cause}),{name:'SessionPersistenceCorruptionError'});};
+  const resume=f.ctx.agents.resume.bind(f.ctx.agents);
+  const traceEvents=[];
+  f.runtime.contextTrace={enabled:()=>true,emit:(event,session,fields)=>traceEvents.push({event,session,fields}),async *stream(_k,_r,_m,next){yield* next();}};
+  const initialCreated=f.calls.agents.length;
+  for(const nonLegacy of [
+    Object.assign(new Error('other corruption',{cause:Object.assign(new Error('truncated jsonl'),{name:'SessionFormatError'})}),{name:'SessionPersistenceCorruptionError'}),
+    Object.assign(new Error('bad key'),{code:'INVALID_CREDENTIAL'}),
+    Object.assign(new Error('aborted'),{name:'AbortError'}),
+  ]){
+    f.ctx.agents.resume=async()=>{throw nonLegacy;};
+    await assert.rejects(f.runtime.retry(id));
+    assert.equal((await f.store.getProfile(id)).chatSessionId,priorId);
+    assert.equal(f.calls.agents.length,initialCreated);
+    assert.equal(f.runtime.chatExecution(id).quiescent,true);
+  }
+  f.ctx.agents.resume=async()=>{throw legacyErr();};
+  await f.store.updateState(id,{waitingUntil:new Date(Date.now()+60000).toISOString(),pendingIntent:{kind:'wait',waitId:'w1'}});
+  await assert.rejects(f.runtime.retry(id),{name:'SessionPersistenceCorruptionError'});
+  assert.equal((await f.store.getProfile(id)).chatSessionId,priorId);
+  assert.equal(f.calls.agents.length,initialCreated);
+  await f.store.updateState(id,{waitingUntil:null,pendingIntent:null});
+  await f.runtime.retry(id);
+  const rebound=f.runtime.live.get(id);
+  assert.notEqual(rebound.id,priorId);
+  assert.equal((await f.store.sessionOwner(priorId)).companionId,id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['retry-after-restart']);
+  assert.ok(traceEvents.some(e=>e.event==='startup'&&e.fields.stage==='resume'&&e.fields.error==='LEGACY_STEP'&&e.fields.existing===true));
+  assert.ok(traceEvents.some(e=>e.event==='startup'&&e.fields.stage==='create'));
+  assert.ok(traceEvents.some(e=>e.event==='startup'&&e.fields.stage==='bind'));
+  assert.ok(traceEvents.some(e=>e.event==='dispatch'));
+  rebound.status='idle';
+  await f.runtime.finishTurn(await f.store.sessionOwner(rebound.id),{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'error');
+  f.ctx.agents.resume=resume;
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['retry-after-restart']);
+  assert.equal((await f.store.listMessages(id)).messages.filter(m=>m.id==='retry-after-restart').length,1);
+});
+
+test('settled old turn with queued follow-up hides stale error while a real next-turn failure remains retryable',async t=>{
+  const f=await fixture(t),id='kaka',errors=[];
+  f.runtime.subscribe(()=>{if(f.runtime.status(id).error)errors.push(f.runtime.status(id).error);});
+  await f.runtime.submit(id,{clientId:'first-q',text:'First synthetic question'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.reply(owner,{intent:'Answer first'});
+  await f.runtime.submit(id,{clientId:'second-q',text:'Second queued question'});
+  agent.status='idle';
+  const overflow={data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}};
+  await f.runtime.finishTurn(owner,overflow);
+  assert.deepEqual(errors,[]);
+  assert.equal(f.runtime.state(id).phase,'thinking');
+  assert.equal(f.runtime.state(id).error,undefined);
+  assert.equal((await f.store.getMessage(id,'first-q')).status,'sent');
+  assert.equal((await f.store.getMessage(id,'second-q')).status,'received');
+  await f.runtime.flush(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['second-q']);
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,overflow);
+  assert.equal(f.runtime.state(id).phase,'error');
+  assert.ok(f.runtime.status(id).error);
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['second-q']);
+});
+
+test('unanswered old turn or partial delivery with concurrent new input reports error and preserves retry',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'unanswered-first',text:'First unanswered question'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.submit(id,{clientId:'concurrent-second',text:'Second concurrent question'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'error');
+  assert.ok(f.runtime.status(id).error);
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['unanswered-first','concurrent-second']);
+  const draft=await prepareReply({store:f.store,companionId:id,sourceMessageIds:['unanswered-first'],parts:['Part one','Part two']});
+  const controller=new AbortController(),stop=f.runtime.subscribe(e=>{if(e.kind==='message')controller.abort();});
+  await assert.rejects(f.runtime.publish(id,draft,controller.signal));stop();
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'error');
+  assert.equal((await f.store.getState(id)).replyDraft.id,draft.id);
+  await f.runtime.retry(id);
+  assert.deepEqual((await f.store.listMessages(id)).messages.filter(m=>m.role==='assistant').map(m=>m.id),draft.parts.map(p=>p.id));
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['concurrent-second']);
+});
+
+test('legitimate quiet completion, proactive follow-up settlement and cancel preserve input isolation',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'quiet-first',text:'First message'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.submit(id,{clientId:'quiet-second',text:'Second message'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'completed'}}});
+  assert.equal((await f.store.getMessage(id,'quiet-first')).status,'sent');
+  assert.equal((await f.store.getMessage(id,'quiet-second')).status,'received');
+  assert.equal(f.runtime.state(id).phase,'thinking');
+  await f.runtime.flush(id);
+  await f.runtime.reply(owner,{intent:'Answer second'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'completed'}}});
+  await f.store.updateProfile(id,{settings:{proactiveEnabled:true}});
+  f.runtime.state(id).proactiveIntent={sourceIds:['quiet-first'],decision:{action:'contact'}};
+  const proactive=await f.runtime.reply(owner,{intent:'Independent follow-up'});
+  assert.equal(proactive.delivered,true);
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'idle');
+  assert.equal(f.runtime.state(id).error,undefined);
+  await f.runtime.submit(id,{clientId:'cancel-me',text:'Cancel this'});
+  f.runtime.state(id).inboxBatches.set('synthetic-inbox',['cancel-me']);
+  await f.runtime.cancel(id);
+  assert.equal(f.runtime.state(id).inboxBatches.size,0);
+  await eventually(()=>f.runtime.chatExecution(id).quiescent,'cancel settles');
+});

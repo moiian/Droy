@@ -120,10 +120,10 @@ export function chatReplyReceipt(value) {
 
 // No text, raw model/provider IDs, paths, external addresses, source IDs,
 // or error messages are written. Local opt-in marker; bounded log, no upload.
-const events=new Set(['receive','enqueue','flush','dispatch','delivery','learning-start','learning-queued','request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload','pressure-decision','retry-input-dedup']);
+const events=new Set(['startup','receive','enqueue','flush','dispatch','delivery','learning-start','learning-queued','request-start','request-end','admission','pressure-compaction','request-retry','compaction/start','compaction/end','restore','turn-end','image-offload','pressure-decision','retry-input-dedup']);
 const kinds=new Set(['planner','replyer','conversation-summary','compaction','memory-learning','memory-recall','expression-selection','sticker-selection','proactive','unknown']);
 const finishKinds=new Set(['stop','tool-calls','max-tokens','error','aborted','completed','blocked','cancelled','unknown']);
-const errorCodes=new Set(['CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','DROY_IMAGE_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','COMPANION_MODEL_MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE','COMPANION_INVALID_LEARNING','COMPANION_SUMMARY_RETRY_LATER','COMPANION_LEARNING_SOURCE_REQUIRED','COMPANION_LEARNING_STATE_LIMIT','COMPACTION_NOT_SMALLER','COMPACTION_EMPTY_SUMMARY','COMPACTION_SURFACE_CHANGED','COMPACTION_UNBALANCED','COMPACTION_NO_TURN','UNSUPPORTED_CONTENT']);
+const errorCodes=new Set(['LEGACY_STEP','SessionPersistenceCorruptionError','SessionPersistenceNotFoundError','SessionFormatUnsupportedError','COMPANION_MODEL_REQUIRED','COMPANION_CANCELLED','COMPANION_SESSION_CONFLICT','INVALID_CREDENTIAL','AbortError','CONTEXT_WINDOW_EXCEEDED','DROY_CONTEXT_PRESSURE','DROY_IMAGE_PRESSURE','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_MODEL_FAILED','MAX_TOKENS','COMPANION_MODEL_MAX_TOKENS','ABORTED','TIMEOUT','EMPTY_RESPONSE','COMPANION_CONTEXT_COMPACTION_STALLED','COMPANION_CONTEXT_SOURCE_TOO_LARGE','COMPANION_LEARNING_STALE','COMPANION_INVALID_LEARNING','COMPANION_SUMMARY_RETRY_LATER','COMPANION_LEARNING_SOURCE_REQUIRED','COMPANION_LEARNING_STATE_LIMIT','COMPACTION_NOT_SMALLER','COMPACTION_EMPTY_SUMMARY','COMPACTION_SURFACE_CHANGED','COMPACTION_UNBALANCED','COMPACTION_NO_TURN','UNSUPPORTED_CONTENT']);
 const numericFields=['committed','draftParts','targetWidth','targetHeight','turn','step','window','outputCap','estimatedInput','nativeEstimate','threshold','images','visualTokens','toolResults','toolCalls','snapshots','snapshotTokens','inputTokens','outputTokens','cacheReadTokens','cacheWriteTokens','totalTokens','before','after','pending','delivered','elapsedMs','offloadedImages','pressureAttempts','retiredInputs','reasoningChars','textChars','requestedImages','verifiedImages'];
 const safeError=value=>errorCodes.has(value)?value:'unknown';
 export function createContextTrace(home=process.env.DSH_HOME) {
@@ -141,6 +141,7 @@ export function createContextTrace(home=process.env.DSH_HOME) {
     try {
       const entry={event,session:alias(sessionIds,session),time:Date.now(),relativeMs:Date.now()-origin};
       if(['basalt','native','fallback'].includes(fields.pricing))entry.pricing=fields.pricing;
+      if(['activePending','profile','workspace','resolve','agent','resume','mount','create','bind','updateState','dispatch'].includes(fields.stage))entry.stage=fields.stage;
       if(kinds.has(fields.kind))entry.kind=fields.kind;
       if(finishKinds.has(fields.finish))entry.finish=fields.finish;
       if(fields.error!==undefined)entry.error=safeError(fields.error);
@@ -150,7 +151,7 @@ export function createContextTrace(home=process.env.DSH_HOME) {
       if(fields.route!==undefined)entry.route=alias(routes,fields.route);
       if(typeof fields.recovery==='boolean')entry.recovery=fields.recovery;
       if(typeof fields.hasUsage==='boolean')entry.hasUsage=fields.hasUsage;
-      for(const key of ['ready','chatQuiet','globalQuiet','compactorAvailable','autoEnabled','stepAvailable','hard','nativeProgress','sharedProgress'])if(typeof fields[key]==='boolean')entry[key]=fields[key];
+      for(const key of ['existing','ready','chatQuiet','globalQuiet','compactorAvailable','autoEnabled','stepAvailable','hard','nativeProgress','sharedProgress'])if(typeof fields[key]==='boolean')entry[key]=fields[key];
       if(['no-step','retry-limit','auto-disabled','no-compactor','recover','shared-failed','no-progress'].includes(fields.decision))entry.decision=fields.decision;
       if(['reply','quiet','work','wait','none'].includes(fields.action))entry.action=fields.action;
       for(const key of numericFields)if(Number.isFinite(fields[key])&&fields[key]>=0)entry[key]=fields[key];
