@@ -506,7 +506,7 @@ export class CompanionLearning {
       }
     }
   }
-  async run(id,{signal,force=false,learn=true,compact=true,maxContextTokens,protectedIds}={}) {
+  async run(id,{signal,force=false,learn=true,compact=true,maxContextTokens,protectedIds,maxCompactBatches}={}) {
     checkSignal(signal);
     const profile=await this.getProfile(id),initial=await this.store.getState(id),expected=revision(initial);
     const result={companionId:id,learned:false,compacted:false,processedThrough:initial.learnedThroughMessageId ?? null,factsThrough:initial.factsThroughMessageId ?? initial.learnedThroughMessageId ?? null,summaryThrough:initial.summaryThrough ?? null,hasMore:false};
@@ -624,7 +624,8 @@ export class CompanionLearning {
         languageError=error;
         await this.store.updateState(id,{languageLearningStatus:{status:'failed',code:/^(?:COMPANION|MEMORY)_[A-Z_]+$/u.test(error.code ?? '')?error.code:'COMPANION_LANGUAGE_LEARNING_FAILED'}});
       }
-      for(let batch=0;compact&&batch<this.options.maxBatches;batch++) {
+      const compactLimit=Number.isSafeInteger(maxCompactBatches)&&maxCompactBatches>0?Math.min(maxCompactBatches,this.options.maxBatches):this.options.maxBatches;
+      for(let batch=0;compact&&batch<compactLimit;batch++) {
         const state=await this.guard(id,expected,signal);
         const stale=(state.summaryRevision ?? 0)!==expected || state.summaryThrough===null;
         const after=baselineCursor(state,stale?null:state.summaryCursor);
@@ -639,7 +640,7 @@ export class CompanionLearning {
         await this.store.updateState(id,{...summary,summaryThrough:last.id,summaryCursor:page.nextAfter,summaryRevision:expected});
         result.compacted=true;result.summaryThrough=last.id;
         if(!page.hasMore)break;
-        if(batch===this.options.maxBatches-1)result.hasMore=true;
+        if(batch===compactLimit-1)result.hasMore=true;
       }
       if(languageError)throw languageError;
       return result;
@@ -648,9 +649,10 @@ export class CompanionLearning {
       throw error;
     }
   }
-  async contextMessages(id,{signal,maxContextTokens,protectedIds}={}) {
+  async contextMessages(id,{signal,maxContextTokens,protectedIds,maxForegroundBatches}={}) {
     checkSignal(signal);
     const profile=await this.getProfile(id),initial=await this.store.getState(id),expected=revision(initial),enabled=profile.settings.memoryEnabled;
+    let foregroundBatches=0;
     while(true) {
       const state=await this.guard(id,expected,signal,enabled);
       const stale=(state.summaryRevision ?? 0)!==expected || state.summaryThrough===null;
@@ -664,12 +666,14 @@ export class CompanionLearning {
       }
       const after=baselineCursor(state,contextState.summaryCursor),page=await this.page(id,after);
       const count=summaryPrefix(page,contextState,this.options,maxContextTokens,this.getLocale(),this.getStickers(),protectedIds);
-      if(!count) {
+      const softCapped=Number.isSafeInteger(maxForegroundBatches)&&maxForegroundBatches>0&&!page.hasMore;
+      if(!count||(softCapped&&foregroundBatches>=maxForegroundBatches)) {
         await this.guard(id,expected,signal,enabled);
         return {state:contextState,messages:activeMessages(page.messages,state,this.getLocale(),this.getStickers())};
       }
       if(enabled) {
-        const result=await this.maintain(id,{signal,learn:false,maxContextTokens,protectedIds});
+        const result=await this.maintain(id,{signal,learn:false,maxContextTokens,protectedIds,
+          ...(softCapped?{maxCompactBatches:maxForegroundBatches-foregroundBatches}:{})});
         if(result.discarded)fail('COMPANION_LEARNING_STALE');
         const next=await this.guard(id,expected,signal);
         if(baselineCursor(next,next.summaryCursor)===after)fail('COMPANION_CONTEXT_COMPACTION_STALLED');
@@ -680,6 +684,7 @@ export class CompanionLearning {
         await this.guard(id,expected,signal,false);
         this.transientContexts.set(id,{revision:expected,baseline:state.forgottenThrough ?? 'seq:0',...summary,summaryCursor:prefix.nextAfter,summaryThrough:prefix.messages.at(-1).id});
       }
+      foregroundBatches++;
     }
   }
   async recall(id,messages,{signal,limit=this.options.recallLimit,query,from,to}={}) {

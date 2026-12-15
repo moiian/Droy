@@ -844,3 +844,23 @@ test('repeated truncated or non-shrinking summary never advances history and has
   assert.equal(calls,2);assert.equal((await f.store.getState('kaka')).summaryCursor,undefined);
   assert.equal((await f.store.listMessages('kaka',{after:'seq:0'})).messages.length,6);
 });
+
+test('soft foreground summary defers remaining batches after one validated pass while hard/background catches up',async t=>{
+  const f=await fixture(t,{options:{compactAfter:48,retainMessages:20,batchMessages:80,maxBatches:4}});
+  for(let i=0;i<10;i++)await f.append('fg-batch-'+i,'Synthetic foreground history '+i+' '+'detailed background '.repeat(90),{role:i%2?'assistant':'user'});
+  const calls=[];
+  f.learning.generate=async(_profile,_system,input,options)=>{
+    calls.push({count:input.messages.length,attempt:options.summaryAttempt});
+    if(options.summaryAttempt===0&&input.messages.length>3)throw Object.assign(new Error('truncated'),{code:'COMPANION_MODEL_MAX_TOKENS'});
+    return JSON.stringify({topics:[{text:'Compact foreground checkpoint',sourceIds:[input.messages[0].id]}],background:[],progress:[],pending:[],agreements:[]});
+  };
+  const soft=await f.learning.contextMessages('kaka',{maxContextTokens:3000,maxForegroundBatches:1});
+  assert.equal(calls.length,2,'soft foreground stops after one validated batch (attempt 0 truncated + halved attempt 1)');
+  assert.ok(soft.state.summaryThrough,'first validated prefix committed');
+  assert.ok(soft.messages.length<10&&soft.messages.length>2,'remaining older messages deferred rather than looping foreground calls');
+  const beforeHard=calls.length;
+  const hard=await f.learning.contextMessages('kaka',{maxContextTokens:3000});
+  assert.ok(calls.length>beforeHard,'uncapped hard/background path finishes remaining summary batches');
+  assert.ok(hard.messages.length<soft.messages.length);
+  assert.equal((await f.store.listMessages('kaka',{after:'seq:0'})).messages.length,10,'raw durable history stays intact');
+});

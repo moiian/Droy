@@ -369,10 +369,11 @@ export class CompanionRuntime {
   prepareCompanionCall(model,signal,kind,summaryAttempt=0) {
     return this.ctx.llm.prepareCall(model,signal,(controls,info)=>smallWindowControls(controls,info,kind,summaryAttempt));
   }
-  async context(id,owner,signal=this.lifetime.signal,historyLimit) {
+  async context(id,owner,signal=this.lifetime.signal,historyLimit,{hard=false}={}) {
     const profile = await this.store.getProfile(id),budget=await this.contextBudget(id,signal);
     const maxContextTokens=historyLimit===undefined?budget:Math.min(budget??historyLimit,historyLimit);
-    const page=await this.learner.contextMessages(id,{signal,maxContextTokens,protectedIds:this.state(id).inFlightIds});
+    const page=await this.learner.contextMessages(id,{signal,maxContextTokens,protectedIds:this.state(id).inFlightIds,
+      ...(hard?{}:{maxForegroundBatches:1})});
     const state=page.state;
     const excluded = new Set(state.forgottenMessageIds ?? []);
     const messages = page.messages.filter(item=>!excluded.has(item.id) && item.status !== 'failed');
@@ -573,13 +574,13 @@ export class CompanionRuntime {
         ...(['companion_reply','companion_emoji'].includes(tool.name)?{parameters:replyParameters(tool.parameters,locale)}:{})}));
       return assembly;
     },{prepend:true});
-    this.plannerAdmission?.attach(agent,async({signal,maxContextTokens})=>{
+    this.plannerAdmission?.attach(agent,async({signal,maxContextTokens,hard})=>{
       const id=owner.companionId,inputRevision=this.plannerRevisions.get(agent);
       if(inputRevision!==this.state(id).revision)return false;
       const previousSources=this.contextSources.get(owner.sessionId);
       let accepted=false;
       try{
-        const rebuilt=plannerContextText(await this.context(id,owner,signal,maxContextTokens));
+        const rebuilt=plannerContextText(await this.context(id,owner,signal,maxContextTokens,{hard:!!hard}));
         signal?.throwIfAborted();
         if(inputRevision!==this.state(id).revision||textEstimate(rebuilt)>=textEstimate(sharedText)-64)return false;
         sharedText=rebuilt;accepted=true;return true;

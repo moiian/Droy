@@ -288,3 +288,36 @@ test('soft no-gain refresh is suppressed across tool steps and new input restore
   await send('Second input',2,'新'.repeat(10900));
   assert.ok(attempts>1);
 });
+
+test('native auto NOT_SMALLER suppresses repeated calls on unchanged region until region grows or hard pressure occurs',async t=>{
+  let hugeSummary=true;
+  const {agent,adapter,send,meter}=await fixture(t,{window:16384,auto:true,admission:true});
+  const origStream=adapter.stream.bind(adapter);
+  adapter.stream=async function*(options){
+    const summary=options.purpose==='compaction'||options.messages.at(-1)?.content.some(b=>b.type==='text'&&b.text.includes('acting as a compaction engine'));
+    if(summary&&hugeSummary){
+      adapter.summaries.push(options);
+      yield {type:'block-start',index:0,blockType:'text'};
+      yield {type:'block-end',index:0,block:{type:'text',text:'Bloated non-shrinking summary. '.repeat(2600)}};
+      yield {type:'finish',reason:{kind:'stop'}};
+      return;
+    }
+    yield* origStream(options);
+  };
+  const big='Synthetic context block. '.repeat(160),med='Synthetic context block. '.repeat(50);
+  // Cross native auto threshold (10240) while staying below the 14080 hard limit.
+  let n=1;
+  while(n<=12&&meter.measure(agent.session).totalTokens<9900)await send('Turn '+n+' '+big,n++);
+  while(n<=20&&meter.measure(agent.session).totalTokens<10240)await send('Step '+n+' '+med,n++);
+  await send('First over-threshold turn',n++);
+  const afterFirst=adapter.summaries.length;
+  assert.ok(afterFirst>0,'native auto compaction must have been attempted');
+  // Next short turn keeps the exact same compactable region under soft pressure: native auto must be suppressed.
+  await send('Short follow-up turn',n++);
+  assert.equal(adapter.summaries.length,afterFirst,'unchanged region is suppressed across turns under soft pressure');
+  // Adding enough content to expand the compactable region or reach hard pressure re-enables compaction.
+  hugeSummary=false;
+  for(let i=0;i<6&&adapter.summaries.length===afterFirst;i++)await send('Grow '+i+' '+big,n++);
+  assert.ok(adapter.summaries.length>afterFirst,'region growth or hard pressure restores native compaction');
+  assert.ok(agent.session.surface.replaceGeneration>0,'compaction succeeds once summary shrinks');
+});

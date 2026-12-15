@@ -108,6 +108,52 @@ function mergeImageTargets(...groups){
 // hook runs native compaction; no already-built request is mutated.
 export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace()) {
   const steps=new WeakMap(),refreshers=new WeakMap(),stalled=new WeakMap();
+  const managedAgents=new WeakSet(),softAutoAgents=new WeakSet(),guardedEngines=new WeakSet(),nativeNoGain=new WeakMap();
+  const skipNativeNoGain=Symbol('droy-native-no-gain-skip');
+  const nativeRegionKey=(agent,start,end)=>{
+    const route=agent.session.requestContext?.(),nodes=agent.session.surface.nodes;
+    const sIdx=nodes.indexOf(start),eIdx=nodes.indexOf(end);
+    const slice=sIdx>=0&&eIdx>=sIdx?nodes.slice(sIdx,eIdx+1):[start,end];
+    const active=slice.flatMap(seq=>{
+      const ev=agent.session.eventAt(seq),msg=ev?agent.session.deriveEventMessage(ev):null;
+      if(!msg)return [];
+      const offloaded=(msg.content??[]).filter(b=>b.type==='image'&&b.offloaded).length;
+      return [[seq,offloaded]];
+    });
+    return createHash('sha256').update(JSON.stringify([
+      route?.provider,route?.model,route?.contextWindow,agent.options?.maxTokens,active,
+    ])).digest('hex');
+  };
+  const nativeRouteKey=agent=>{
+    const route=agent.session.requestContext?.();
+    return JSON.stringify([route?.provider,route?.model,route?.contextWindow,agent.options?.maxTokens]);
+  };
+  const rangeTokens=(agent,range)=>{
+    if(!range)return 0;
+    const nodes=measurement(agent)?.nodes??[],first=nodes.findIndex(n=>n.seq===range.start),last=nodes.findIndex(n=>n.seq===range.end);
+    return first<0||last<first?0:nodes.slice(first,last+1).reduce((n,item)=>n+item.tokens,0);
+  };
+  const isNativeNoGain=(agent,range,allowGrowth=false)=>{
+    if(!range)return false;
+    const state=nativeNoGain.get(agent),now=Date.now();
+    if(!state)return false;
+    const key=nativeRegionKey(agent,range.start,range.end),until=state.regions.get(key);
+    if(until&&now<until)return true;
+    if(until)state.regions.delete(key);
+    if(allowGrowth&&state.route===nativeRouteKey(agent)&&now<state.until&&rangeTokens(agent,range)<state.tokens+512)return true;
+    return false;
+  };
+  const rememberNativeNoGain=(agent,range,key)=>{
+    const now=Date.now();
+    let state=nativeNoGain.get(agent);
+    if(!state){state={regions:new Map(),route:'',tokens:0,until:0};nativeNoGain.set(agent,state);}
+    for(const [k,until] of state.regions)if(until<=now)state.regions.delete(k);
+    if(state.regions.size>=8)state.regions.delete(state.regions.keys().next().value);
+    state.regions.set(key,now+60000);
+    state.route=nativeRouteKey(agent);
+    state.tokens=rangeTokens(agent,range);
+    state.until=now+60000;
+  };
   const position=(agent,turn,step)=>{
     let current=steps.get(agent);
     if(!current||current.turn!==turn||current.step!==step){
@@ -167,14 +213,15 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
         const history=first<0?0:nodes.slice(first,nodes.findIndex(n=>n.seq===range.end)+1).reduce((n,item)=>n+item.tokens,0);
         const shared=refreshers.has(agent)?Math.max(0,stats.snapshotTokens-2048):0;
         const gap=Math.max(1,estimate-(hard?window-cap-256:threshold)+1);
-        // Do not include the evolving assistant tail in the cooldown key.
+        // Do not include the evolving assistant tail or turn number in the cooldown key;
+        // model/budget, region, user inputs and shared snapshot still invalidate it.
         const key=createHash('sha256').update(JSON.stringify([request.provider,request.model,window,cap,
-          step?.turn,range,history,request.messages.filter(m=>m.role==='user'||m.source?.kind==='runtime-context')
+          range,history,request.messages.filter(m=>m.role==='user'||m.source?.kind==='runtime-context')
             .map(m=>m.content)])).digest('hex');
-        const last=stalled.get(agent);
+        const last=stalled.get(agent),nativeSuppressed=!hard&&isNativeNoGain(agent,range,true);
         if(!step)decision='no-step';
         else if(!hard&&last?.key===key&&Date.now()<last.until)decision='no-progress';
-        else if(!hard&&history<256&&shared<65)decision='no-progress';
+        else if(!hard&&(history<256||nativeSuppressed)&&shared<65)decision='no-progress';
         else if(step.attempts>=2||(!hard&&step.attempts>0))decision='retry-limit';
         else if(!hard&&engine?.config?.auto===false)decision='auto-disabled';
         else if(!engine&&!refreshers.has(agent))decision='no-compactor';
@@ -198,7 +245,37 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
     });
   });
   function attach(agent,refreshShared) {
+    managedAgents.add(agent);
     if(refreshShared)refreshers.set(agent,refreshShared);
+    const compactor=resolvePlannerCompactor(ctx,agent);
+    if(compactor&&!guardedEngines.has(compactor)&&typeof compactor.compactIfNeeded==='function'&&typeof compactor.compactRegion==='function') {
+      guardedEngines.add(compactor);
+      const origIfNeeded=compactor.compactIfNeeded.bind(compactor),origRegion=compactor.compactRegion.bind(compactor);
+      compactor.compactIfNeeded=async function(targetAgent,trigger,signal){
+        if(trigger!=='pressure'||!managedAgents.has(targetAgent))return origIfNeeded(targetAgent,trigger,signal);
+        softAutoAgents.add(targetAgent);
+        try {return await origIfNeeded(targetAgent,trigger,signal);}
+        catch(error){if(error===skipNativeNoGain)return null;throw error;}
+        finally{softAutoAgents.delete(targetAgent);}
+      };
+      compactor.compactRegion=async function(start,end,targetAgent,signal){
+        if(!managedAgents.has(targetAgent))return origRegion(start,end,targetAgent,signal);
+        const key=nativeRegionKey(targetAgent,start,end);
+        if(softAutoAgents.has(targetAgent)&&isNativeNoGain(targetAgent,{start,end})) {
+          trace.emit('pressure-decision',targetAgent.id,{decision:'no-progress',hard:false});
+          throw skipNativeNoGain;
+        }
+        try {
+          const result=await origRegion(start,end,targetAgent,signal);
+          nativeNoGain.delete(targetAgent);
+          return result;
+        } catch(error) {
+          const code=compactionErrorCode(error);
+          if(code==='COMPACTION_NOT_SMALLER'||code==='COMPACTION_EMPTY_SUMMARY')rememberNativeNoGain(targetAgent,{start,end},key);
+          throw error;
+        }
+      };
+    }
     // A proposed step can be rejected or skipped. JSONL replay requires
     // every system/message replacement to be inside an actual open step.
     agent.ctx.on('agent/pre-step',async(payload,next)=>{
@@ -240,12 +317,13 @@ export function installPlannerAdmission(ctx,getAgent,trace=createContextTrace())
         const tryShared=async gap=>{
           if(payload.signal?.aborted||!refresh||plan.shared<65)return;
           const maxContextTokens=Math.max(2048,plan.snapshotTokens-Math.max(256,gap+128));
-          try{sharedProgress=await refresh({signal:payload.signal,maxContextTokens});}
+          try{sharedProgress=await refresh({signal:payload.signal,maxContextTokens,hard:plan.hard});}
           catch(cause){sharedError=cause?.code??'unknown';}
         };
         const sharedFirst=plan.shared>=plan.gap&&plan.history<plan.gap+256;
         if(sharedFirst)await tryShared(plan.gap);
-        if(!sharedProgress&&engine&&plan.range&&(plan.hard||plan.history>=256)&&!payload.signal?.aborted) {
+        const skipNative=!plan.hard&&isNativeNoGain(agent,plan.range,true);
+        if(!sharedProgress&&!skipNative&&engine&&plan.range&&(plan.hard||plan.history>=256)&&!payload.signal?.aborted) {
           try {
             await engine.compactRegion(plan.range.start,plan.range.end,agent,payload.signal);
           }catch(cause){error=compactionErrorCode(cause);}
