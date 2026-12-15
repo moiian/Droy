@@ -54,7 +54,7 @@ internal object NativeCreationJson {
     }
     fun models(value: JSONObject): List<NativeModel> = decode {
         val rows = value.getJSONArray("models")
-        (0 until rows.length()).map { rows.getJSONObject(it).let { row -> NativeModel(row.string("provider"), row.string("id"), row.string("name"), row.optString("providerName", row.string("provider"))) } }
+        (0 until rows.length()).map { rows.getJSONObject(it).let { row -> io.droyagent.app.nativeui.data.NativeModelJson.catalog(row.string("provider"), row.optString("providerName", row.string("provider")), row) } }
             .distinctBy { it.provider to it.id }
     }
     fun draft(value: JSONObject, expected: String? = null): NativeCreationDraftStatus = decode {

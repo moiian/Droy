@@ -59,7 +59,7 @@ function fixtureModelText(input) {
   return 'Fictional companion response.';
 }
 
-async function fixture(t, { directory, store: suppliedStore, legacy = true, debounceMs = 1000, learningMessages = 12, stream, failWorkCreation = false,seedKakaModel=true,locale='en',beforeInitialize,withAttachments=false,inputModalities,workspaceIdPrefix='workspace-',workspaceSeeds=[] } = {}) {
+async function fixture(t, { directory, store: suppliedStore, legacy = true, debounceMs = 1000, learningMessages = 12, stream, failWorkCreation = false,seedKakaModel=true,locale='en',beforeInitialize,withAttachments=false,inputModalities,llmSetup,workspaceIdPrefix='workspace-',workspaceSeeds=[] } = {}) {
   const ownsDirectory = !directory;
   directory ??= await mkdtemp(join(tmpdir(), 'droy-companion-runtime-'));
   const store = suppliedStore ?? await (legacy ? openLegacyCompanionStore({ directory }) : CompanionStore.open({ directory }));
@@ -127,7 +127,7 @@ async function fixture(t, { directory, store: suppliedStore, legacy = true, debo
     if (failWorkCreation && input.meta.cwd.endsWith('/work')) return Promise.reject(new Error('FICTIONAL_WORK_START_FAILED'));
     return makeAgent(input, false);
   }, resume: input => makeAgent(input, true), get: id => agents.get(id) });
-  ctx.provide('llm', {
+  if(!llmSetup)ctx.provide('llm', {
     async prepareCall(config, signal) {
       const call = { config, signal }; calls.llm.push(call);
       return { config, inputModalities, async *stream(input) {
@@ -147,6 +147,7 @@ async function fixture(t, { directory, store: suppliedStore, legacy = true, debo
     async resolveCallConfig(config) { return config; },
   });
   if(withAttachments)await ctx.plugin(MobileAttachments,{dshHome:join(directory,'attachment-host')});
+  if(llmSetup)await llmSetup(ctx);
   await ctx.plugin({ name: 'companion-runtime-fixture', inject: ['tools', 'systemPrompt', 'settings', 'workspaceRegistry', 'workingDirectory', 'agentDefaultModel', 'droyInitialization', 'sessionController', 'agents', 'llm',...(withAttachments?['attachments']:[])],
     apply(scope) { runtimeContext = scope; } });
   const runtime = new CompanionRuntime({ ctx: runtimeContext, store, directory, options: { debounceMs, learningMessages, factLearningMessages: learningMessages,
@@ -1812,4 +1813,293 @@ test('a memory open waiting for profile lookup cannot create a worker after runt
     assert.equal(f.runtime.memories.size, 0);
     await assert.rejects(stat(join(f.directory, 'kaka', 'memory')), error => error.code === 'ENOENT');
   } finally { release(); f.store.getProfile = original; }
+});
+
+test('chat reply tool renders only one receipt while real long Chinese reply remains in history',async t=>{
+  const body='这是一段合成测试回复。'.repeat(150);
+  const f=await fixture(t,{stream:async function*(){yield {type:'text-delta',text:body};yield {type:'finish',reason:{kind:'stop'}};}});
+  await f.store.appendMessage('kaka',{id:'long-reply-test',role:'user',text:'Synthetic long reply request'});
+  const agent=await f.runtime.agent('kaka'),tool=f.ctx.tools.get('companion_reply',agent);
+  const result=await tool.execute({msg_id:'long-reply-test',reply_reference:'Synthetic long reply'}, {agent,concludeTurn(){}});
+  assert.equal(result.text,body);
+  const rendered=tool.output.render({},result);
+  assert.ok(!JSON.stringify(rendered).includes(body));
+  assert.ok(JSON.stringify(rendered).includes(result.messageIds[0]));
+  assert.equal((await f.store.getMessage('kaka',result.messageIds[0])).text,body);
+});
+
+test('nonempty chat reply at max tokens is delivered once with an explicit continuation marker',async t=>{
+  const f=await fixture(t,{stream:async function*(){yield {type:'text-delta',text:'Synthetic partial reply.'};yield {type:'finish',reason:{kind:'max-tokens'}};}});
+  await f.store.appendMessage('kaka',{id:'truncated-source',role:'user',text:'Synthetic long request'});
+  const agent=await f.runtime.agent('kaka'),tool=f.ctx.tools.get('companion_reply',agent);
+  let concluded=false;
+  const result=await tool.execute({msg_id:'truncated-source',reply_reference:'Synthetic answer'}, {agent,concludeTurn(){concluded=true;}});
+  assert.equal(result.truncated,true);assert.equal(concluded,true);
+  assert.match(result.text,/Output limit reached/);
+  assert.equal((await f.store.getMessage('kaka',result.messageIds[0])).text,result.text);
+});
+
+test('actual OpenAI-compatible adapter sends verified Replyer pixels and summary-specific reasoning on a local mock endpoint',async t=>{
+  const requests=[];
+  const server=createServer(async(req,res)=>{
+    let body='';for await(const chunk of req)body+=chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    for(const item of [
+      '{"choices":[{"delta":{"role":"assistant","content":""},"index":0,"finish_reason":null}]}',
+      '{"choices":[{"delta":{"content":"Fictional visual reply."},"index":0,"finish_reason":null}]}',
+      '{"choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}',
+      '[DONE]'])res.write('data: '+item+'\n\n');
+    res.end();
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+  const previous=process.env.DROY_SYNTHETIC_PI_KEY;process.env.DROY_SYNTHETIC_PI_KEY='fictional-key';
+  t.after(()=>{if(previous===undefined)delete process.env.DROY_SYNTHETIC_PI_KEY;else process.env.DROY_SYNTHETIC_PI_KEY=previous;});
+  const f=await fixture(t,{withAttachments:true,llmSetup:async ctx=>{
+    const {default:Llm}=await import('@deepseek-ai/dsh-llm');
+    const PiAi=await import('../../generated/dsh/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js');
+    await ctx.plugin(Llm);
+    await ctx.plugin(PiAi,{providers:{'fixture-a':{
+      apiKeyEnv:'DROY_SYNTHETIC_PI_KEY',api:'openai-completions',baseURL:'http://127.0.0.1:'+server.address().port+'/v1',
+      models:[{id:'model-a',contextWindow:16384,maxTokens:2048,input:['text','image'],droyVision:'basalt-daily',reasoningEfforts:{low:'low',xhigh:'xhigh'}},
+        {id:'model-text',contextWindow:16384,maxTokens:2048,input:['text']}]
+    }}});
+  }});
+  await f.store.updateProfile('kaka',{settings:{memoryEnabled:false,proactiveEnabled:false}});
+  const png=encodePng({width:1536,height:1024,channels:4,pixels:Buffer.alloc(1536*1024*4,150)});
+  const ref=await f.ctx.attachments.saveImage({data:png,mediaType:'image/png',name:'fixture-vision.png'});
+  await f.store.putUpload('kaka',{id:'wire-upload',name:ref.name,mediaType:'image/png',bytes:ref.bytes,ref,url:'/droy/companions/kaka/attachments/wire-upload'});
+  await f.store.appendMessage('kaka',{id:'wire-source',role:'user',type:'image',text:'Describe this synthetic image.',attachments:[{id:'wire-upload',name:ref.name,mediaType:'image/png',bytes:ref.bytes}]});
+  const pricing=f.ctx.llm.imageRequestPricing('fixture-a','model-a');
+  assert.equal(pricing.priceImages([{attachment:ref}])[0].visualTokens,672);
+  assert.equal(f.ctx.llm.imageRequestPricing('fixture-a','model-text'),undefined);
+  await f.store.updateProfile('kaka',{model:{...modelA,reasoningEffort:'xhigh'}});
+  const agent=await f.runtime.agent('kaka'),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Describe the image.'});
+  const imageParts=body=>body.messages.flatMap(m=>Array.isArray(m.content)?m.content:[]).filter(b=>b.type==='image_url');
+  assert.equal(imageParts(requests.at(-1)).length,1);
+  assert.match(imageParts(requests.at(-1))[0].image_url.url,/^data:image\/png;base64,/);
+  const wire=Buffer.from(imageParts(requests.at(-1))[0].image_url.url.split(',')[1],'base64');
+  assert.deepEqual([wire.readUInt32BE(16),wire.readUInt32BE(20)],[1024,682]);
+  assert.equal(requests.at(-1).reasoning_effort,'xhigh');
+  const profile=await f.runtime.profileForUse('kaka');
+  const content=[{type:'text',text:'Synthetic comparison.'},{type:'image',attachment:ref}];
+  for(const color of [60,90]){
+    const data=encodePng({width:1536,height:1024,channels:4,pixels:Buffer.alloc(1536*1024*4,color)});
+    const attachment=await f.ctx.attachments.saveImage({data,mediaType:'image/png',name:'fixture-'+color+'.png'});
+    content.push({type:'image',attachment});
+  }
+  const compare=()=>f.runtime.generate(profile,'Synthetic comparison.',null,{kind:'replyer',messages:[{role:'user',content}]});
+  await compare();
+  assert.equal(imageParts(requests.at(-1)).length,3);
+  const count=requests.length;
+  content[0].text='超'.repeat(13000);
+  await assert.rejects(compare(),code('COMPANION_CONTEXT_WINDOW_EXCEEDED'));
+  assert.equal(requests.length,count);
+  await f.ctx.systemPrompt.assemble({agent,scope:agent});
+  const config=await agent.ctx.waterfall('agent/request',{},()=>Promise.resolve(agent.options));
+  const dispatch=async purpose=>{
+    const {createUserMessage}=await import('@deepseek-ai/dsh-llm');
+    const request={...config,sessionId:agent.id,purpose,system:'Fixture',messages:[createUserMessage({source:{kind:'user'},content:[{type:'text',text:'Fixture'}]})]};
+    for await(const chunk of f.ctx.llm.stream(request))if(chunk.type==='finish')assert.equal(chunk.reason.kind,'stop');
+  };
+  await dispatch(undefined);
+  assert.equal(requests.at(-1).reasoning_effort,'xhigh');
+  await dispatch('compaction');
+  assert.equal(requests.at(-1).reasoning_effort,'low');
+  await f.runtime.generate(profile,'Synthetic selector','fixture',{kind:'expression-selection'});
+  assert.equal(requests.at(-1).reasoning_effort,undefined);
+  await f.runtime.generate(profile,'Synthetic summary instruction',{messages:[]},{kind:'conversation-summary'});
+  const summary=requests.at(-1);
+  assert.equal(summary.max_completion_tokens??summary.max_tokens,3072);
+  assert.equal(summary.reasoning_effort,'low');
+  await f.store.updateProfile('kaka',{model:modelA});
+  await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Default.'});
+  assert.equal(requests.at(-1).reasoning_effort,undefined);
+  await f.store.updateProfile('kaka',{model:{provider:'fixture-a',model:'model-text',reasoningEffort:'xhigh'}});
+  await f.runtime.reply(owner,{msg_id:'wire-source',reply_reference:'Respond on text-only route.'});
+  assert.equal(imageParts(requests.at(-1)).length,0);
+  assert.equal((await f.store.getMessage('kaka','wire-source')).attachments[0].ref,undefined);
+});
+
+test('late overflow after a durable reply is internal, but a later failure remains retryable',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'answered',text:'First synthetic question'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  const overflow={data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}};
+  await f.runtime.reply(owner,{intent:'Answer'});
+  await f.runtime.reply(owner,{intent:'Independent additional answer'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,overflow);
+  assert.equal(f.runtime.state(id).phase,'idle');
+  assert.equal(f.runtime.state(id).error,undefined);
+  assert.equal((await f.store.getMessage(id,'answered')).status,'sent');
+  assert.equal((await f.store.listMessages(id)).messages.filter(m=>m.role==='assistant').length,2);
+  await f.runtime.submit(id,{clientId:'uncovered',text:'New synthetic question'});
+  await f.runtime.flush(id);
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,overflow);
+  assert.equal(f.runtime.state(id).phase,'error');
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['uncovered']);
+});
+
+test('new input during partial delivery preserves stable parts and dispatches only uncovered input',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'old-input',text:'First synthetic question'});
+  await f.runtime.flush(id);
+  const draft=await prepareReply({store:f.store,companionId:id,sourceMessageIds:['old-input'],parts:['First part','Second part']});
+  const controller=new AbortController(),stop=f.runtime.subscribe(e=>{if(e.kind==='message')controller.abort();});
+  await assert.rejects(f.runtime.publish(id,draft,controller.signal));stop();
+  await f.runtime.submit(id,{clientId:'new-input',text:'Another question'});
+  assert.equal((await f.store.getState(id)).replyDraft.id,draft.id);
+  await f.runtime.retry(id);
+  assert.deepEqual((await f.store.listMessages(id)).messages.filter(m=>m.role==='assistant').map(m=>m.id),draft.parts.map(p=>p.id));
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['new-input']);
+  assert.deepEqual((await f.store.getState(id)).pendingMessageIds,['new-input']);
+});
+
+test('startup failure leaves durable input and a quiescent chat for explicit retry',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'cold-input',text:'Cold start fixture'});
+  const open=f.runtime.agent;
+  f.runtime.agent=async()=>{throw Error('Synthetic startup failure');};
+  await assert.rejects(f.runtime.flush(id),/Synthetic startup failure/);
+  assert.equal(f.runtime.chatExecution(id).quiescent,true);
+  assert.deepEqual((await f.store.getState(id)).pendingMessageIds,['cold-input']);
+  f.runtime.agent=open;
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['cold-input']);
+});
+
+test('legacy session step corruption rebinds only for settled user retry and never masks generic or unsafe resume errors',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'seed-msg',text:'Seed synthetic message'});
+  await f.runtime.flush(id);
+  const firstAgent=await f.runtime.agent(id),priorId=firstAgent.id;
+  await f.runtime.reply(await f.store.sessionOwner(priorId),{intent:'Answer seed'});
+  firstAgent.status='idle';
+  await f.runtime.finishTurn(await f.store.sessionOwner(priorId),{data:{reason:{kind:'completed'}}});
+  f.runtime.live.delete(id);f.runtime.handles.delete(id);
+  await f.runtime.submit(id,{clientId:'retry-after-restart',text:'Fictional post-restart message'});
+  const legacyErr=()=>{const cause=Object.assign(new Error('system/message does not match an open turn and step'),{name:'SessionFormatError'});return Object.assign(new Error('corrupt',{cause}),{name:'SessionPersistenceCorruptionError'});};
+  const resume=f.ctx.agents.resume.bind(f.ctx.agents);
+  const traceEvents=[];
+  f.runtime.contextTrace={enabled:()=>true,emit:(event,session,fields)=>traceEvents.push({event,session,fields}),async *stream(_k,_r,_m,next){yield* next();}};
+  const initialCreated=f.calls.agents.length;
+  for(const nonLegacy of [
+    Object.assign(new Error('other corruption',{cause:Object.assign(new Error('truncated jsonl'),{name:'SessionFormatError'})}),{name:'SessionPersistenceCorruptionError'}),
+    Object.assign(new Error('bad key'),{code:'INVALID_CREDENTIAL'}),
+    Object.assign(new Error('aborted'),{name:'AbortError'}),
+  ]){
+    f.ctx.agents.resume=async()=>{throw nonLegacy;};
+    await assert.rejects(f.runtime.retry(id));
+    assert.equal((await f.store.getProfile(id)).chatSessionId,priorId);
+    assert.equal(f.calls.agents.length,initialCreated);
+    assert.equal(f.runtime.chatExecution(id).quiescent,true);
+  }
+  f.ctx.agents.resume=async()=>{throw legacyErr();};
+  await f.store.updateState(id,{waitingUntil:new Date(Date.now()+60000).toISOString(),pendingIntent:{kind:'wait',waitId:'w1'}});
+  await assert.rejects(f.runtime.retry(id),{name:'SessionPersistenceCorruptionError'});
+  assert.equal((await f.store.getProfile(id)).chatSessionId,priorId);
+  assert.equal(f.calls.agents.length,initialCreated);
+  await f.store.updateState(id,{waitingUntil:null,pendingIntent:null});
+  await f.runtime.retry(id);
+  const rebound=f.runtime.live.get(id);
+  assert.notEqual(rebound.id,priorId);
+  assert.equal((await f.store.sessionOwner(priorId)).companionId,id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['retry-after-restart']);
+  assert.ok(traceEvents.some(e=>e.event==='startup'&&e.fields.stage==='resume'&&e.fields.error==='LEGACY_STEP'&&e.fields.existing===true));
+  assert.ok(traceEvents.some(e=>e.event==='startup'&&e.fields.stage==='create'));
+  assert.ok(traceEvents.some(e=>e.event==='startup'&&e.fields.stage==='bind'));
+  assert.ok(traceEvents.some(e=>e.event==='dispatch'));
+  rebound.status='idle';
+  await f.runtime.finishTurn(await f.store.sessionOwner(rebound.id),{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'error');
+  f.ctx.agents.resume=resume;
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['retry-after-restart']);
+  assert.equal((await f.store.listMessages(id)).messages.filter(m=>m.id==='retry-after-restart').length,1);
+});
+
+test('settled old turn with queued follow-up hides stale error while a real next-turn failure remains retryable',async t=>{
+  const f=await fixture(t),id='kaka',errors=[];
+  f.runtime.subscribe(()=>{if(f.runtime.status(id).error)errors.push(f.runtime.status(id).error);});
+  await f.runtime.submit(id,{clientId:'first-q',text:'First synthetic question'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.reply(owner,{intent:'Answer first'});
+  await f.runtime.submit(id,{clientId:'second-q',text:'Second queued question'});
+  agent.status='idle';
+  const overflow={data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}};
+  await f.runtime.finishTurn(owner,overflow);
+  assert.deepEqual(errors,[]);
+  assert.equal(f.runtime.state(id).phase,'thinking');
+  assert.equal(f.runtime.state(id).error,undefined);
+  assert.equal((await f.store.getMessage(id,'first-q')).status,'sent');
+  assert.equal((await f.store.getMessage(id,'second-q')).status,'received');
+  await f.runtime.flush(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['second-q']);
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,overflow);
+  assert.equal(f.runtime.state(id).phase,'error');
+  assert.ok(f.runtime.status(id).error);
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['second-q']);
+});
+
+test('unanswered old turn or partial delivery with concurrent new input reports error and preserves retry',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'unanswered-first',text:'First unanswered question'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.submit(id,{clientId:'concurrent-second',text:'Second concurrent question'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'error');
+  assert.ok(f.runtime.status(id).error);
+  await f.runtime.retry(id);
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['unanswered-first','concurrent-second']);
+  const draft=await prepareReply({store:f.store,companionId:id,sourceMessageIds:['unanswered-first'],parts:['Part one','Part two']});
+  const controller=new AbortController(),stop=f.runtime.subscribe(e=>{if(e.kind==='message')controller.abort();});
+  await assert.rejects(f.runtime.publish(id,draft,controller.signal));stop();
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'error');
+  assert.equal((await f.store.getState(id)).replyDraft.id,draft.id);
+  await f.runtime.retry(id);
+  assert.deepEqual((await f.store.listMessages(id)).messages.filter(m=>m.role==='assistant').map(m=>m.id),draft.parts.map(p=>p.id));
+  assert.deepEqual(f.runtime.state(id).inFlightIds,['concurrent-second']);
+});
+
+test('legitimate quiet completion, proactive follow-up settlement and cancel preserve input isolation',async t=>{
+  const f=await fixture(t),id='kaka';
+  await f.runtime.submit(id,{clientId:'quiet-first',text:'First message'});
+  await f.runtime.flush(id);
+  const agent=await f.runtime.agent(id),owner=await f.store.sessionOwner(agent.id);
+  await f.runtime.submit(id,{clientId:'quiet-second',text:'Second message'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'completed'}}});
+  assert.equal((await f.store.getMessage(id,'quiet-first')).status,'sent');
+  assert.equal((await f.store.getMessage(id,'quiet-second')).status,'received');
+  assert.equal(f.runtime.state(id).phase,'thinking');
+  await f.runtime.flush(id);
+  await f.runtime.reply(owner,{intent:'Answer second'});
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'completed'}}});
+  await f.store.updateProfile(id,{settings:{proactiveEnabled:true}});
+  f.runtime.state(id).proactiveIntent={sourceIds:['quiet-first'],decision:{action:'contact'}};
+  const proactive=await f.runtime.reply(owner,{intent:'Independent follow-up'});
+  assert.equal(proactive.delivered,true);
+  agent.status='idle';
+  await f.runtime.finishTurn(owner,{data:{reason:{kind:'error',error:{code:'CONTEXT_WINDOW_EXCEEDED'}}}});
+  assert.equal(f.runtime.state(id).phase,'idle');
+  assert.equal(f.runtime.state(id).error,undefined);
+  await f.runtime.submit(id,{clientId:'cancel-me',text:'Cancel this'});
+  f.runtime.state(id).inboxBatches.set('synthetic-inbox',['cancel-me']);
+  await f.runtime.cancel(id);
+  assert.equal(f.runtime.state(id).inboxBatches.size,0);
+  await eventually(()=>f.runtime.chatExecution(id).quiescent,'cancel settles');
 });

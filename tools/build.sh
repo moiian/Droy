@@ -5,19 +5,22 @@ project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 workspace_dir=$(dirname "$project_dir")
 skip_dependencies=false
 skip_tests=false
+skip_host_tests=false
 app_name=''
 app_icon=''
 
 usage() {
     cat <<'EOF'
-Usage: tools/build.sh [--skip-deps] [--skip-tests] [--app-name NAME] [--app-icon PNG]
+Usage: tools/build.sh [--skip-deps] [--skip-tests | --skip-host-tests] [--app-name NAME] [--app-icon PNG]
 
 Prepare locked Android Node + DSH, compile the N-API addon, run host tests,
 and build the debug APK and device-test APK. This command never installs an APK.
 
   --skip-deps   Reuse runtime/dsh/node_modules; intended for local iteration.
                The DSH version and patched source hashes are still verified.
-  --skip-tests  Skip host/unit tests, but still build the APKs.
+  --skip-tests       Skip host/unit tests, but still build the APKs.
+  --skip-host-tests  Reuse successful host checks for the exact same revision;
+                     still regenerate runtime assets and run Gradle unit tests.
   --app-name    Set the installed app and system share-target name (default: Droy).
   --app-icon    Use a custom PNG launcher icon.
 
@@ -36,6 +39,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --skip-deps) skip_dependencies=true ;;
         --skip-tests) skip_tests=true ;;
+        --skip-host-tests) skip_host_tests=true ;;
         --app-name|--app-icon)
             build_option=$1
             [ "$#" -ge 2 ] && [ -n "$2" ] || { printf '%s requires a value\n' "$build_option" >&2; exit 2; }
@@ -84,14 +88,8 @@ runtime_dir=${DROY_NODE_RUNTIME_DIR:-"$workspace_dir/artifacts/runtime-node"}
 runtime_dir=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$runtime_dir")
 
 cd "$project_dir"
-if [ "$skip_tests" = false ]; then
+if [ "$skip_tests" = false ] && [ "$skip_host_tests" = false ]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/tests -p 'test_*.py'
-fi
-printf 'Preparing locked Android Node payload...\n'
-if [ -n "${DROY_PATCHELF:-}" ]; then
-    python3 tools/prepare_android_node.py --output "$runtime_dir" --patchelf "$DROY_PATCHELF"
-else
-    python3 tools/prepare_android_node.py --output "$runtime_dir"
 fi
 if [ "$skip_dependencies" = false ]; then
     npm ci --ignore-scripts --no-audit --no-fund --prefix "$project_dir/runtime/dsh"
@@ -99,6 +97,18 @@ else
     [ -f runtime/dsh/node_modules/@deepseek-ai/dsh/package.json ] || fail '--skip-deps requires an existing npm installation'
 fi
 node tools/prepare_dsh.mjs
+# These smoke tests require the generated DSH package and a synthetic native
+# bridge, not the Android binaries. Fail early before native payload builds.
+if [ "$skip_tests" = false ] && [ "$skip_host_tests" = false ]; then
+    node --expose-internals runtime/mobile/tests/profile-smoke.mjs
+    node --expose-internals runtime/mobile/tests/profile-memory-active-smoke.mjs
+fi
+printf 'Preparing locked Android Node payload...\n'
+if [ -n "${DROY_PATCHELF:-}" ]; then
+    python3 tools/prepare_android_node.py --output "$runtime_dir" --patchelf "$DROY_PATCHELF"
+else
+    python3 tools/prepare_android_node.py --output "$runtime_dir"
+fi
 python3 tools/prepare_audio.py
 python3 tools/prepare_voice_models.py
 if [ -n "${DROY_CMAKE:-}" ]; then
@@ -113,15 +123,15 @@ DROY_NDK_DIR="$ndk_dir" DROY_NODE_HEADERS="$runtime_dir/headers/node" tools/buil
 set -- --no-daemon --console=plain "-PdroyNodeRuntimeDir=$runtime_dir"
 [ -z "$app_name" ] || set -- "$@" "-PdroyAppName=$app_name"
 [ -z "$app_icon" ] || set -- "$@" "-PdroyAppIcon=$app_icon"
-if [ "$skip_tests" = false ]; then
+if [ "$skip_tests" = false ] && [ "$skip_host_tests" = false ]; then
     node --expose-internals --test runtime/mobile/tests/*.test.mjs
     node --test runtime/media-input/tests/*.test.mjs
     node --test runtime/voice/tests/*.test.mjs
     node --test runtime/execution/tests/*.test.mjs
     node --test runtime/memory/tests/*.test.mjs
     node --test runtime/privacy/tests/*.test.mjs
-    node --expose-internals runtime/mobile/tests/profile-smoke.mjs
-    node --expose-internals runtime/mobile/tests/profile-memory-active-smoke.mjs
+fi
+if [ "$skip_tests" = false ]; then
     ./gradlew "$@" testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
 else
     ./gradlew "$@" :app:assembleDebug :app:assembleDebugAndroidTest

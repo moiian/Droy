@@ -12,6 +12,7 @@
     "./required-plugins": "./required-plugins.mjs",
     "./memory-host": "./memory-host.mjs",
     "./attachments": "./attachments.mjs",
+    "./vision-budget": "./vision-budget.mjs",
     "./initialize": "./initialize.mjs",
     "./lifecycle": "./lifecycle.mjs",
     "./notifications": "./notifications.mjs",

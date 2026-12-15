@@ -1,0 +1,161 @@
+name: Android Dev
+
+on:
+  push:
+    branches: [dev/context-stability]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-dev-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  context-preflight:
+    if: github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: runtime/dsh/package-lock.json
+      - name: Install locked DSH dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python host tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/tests -p 'test_*.py'
+      - name: Prepare locked DSH and smoke tests
+        run: |
+          node tools/prepare_dsh.mjs
+          node --expose-internals runtime/mobile/tests/profile-smoke.mjs
+          node --expose-internals runtime/mobile/tests/profile-memory-active-smoke.mjs
+      - name: Full mobile host tests
+        run: node --expose-internals --test runtime/mobile/tests/*.test.mjs
+      - name: Other independent host tests
+        run: |
+          node --test runtime/media-input/tests/*.test.mjs
+          node --test runtime/voice/tests/*.test.mjs
+          node --test runtime/execution/tests/*.test.mjs
+          node --test runtime/memory/tests/*.test.mjs
+          node --test runtime/privacy/tests/*.test.mjs
+  build:
+    needs: context-preflight
+    # Only explicit APK requests build, and only after all host checks on this SHA.
+    if: success() && needs.context-preflight.result == 'success' && github.repository == 'moiian/Droy' && github.ref == 'refs/heads/dev/context-stability' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[apk]')) && !contains(github.event.head_commit.message, '[context-probe]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: runtime/dsh/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check disk space and remove unused runner toolchains
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/* /opt/ghc /usr/local/.ghcup
+          df -h
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install pinned build dependencies
+        run: |
+          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          python -m pip install patchelf==0.19.2
+          patchelf --version
+          echo "DROY_PATCHELF=$(command -v patchelf)" >> "$GITHUB_ENV"
+          echo "DROY_CMAKE=$ANDROID_HOME/cmake/3.22.1/bin/cmake" >> "$GITHUB_ENV"
+          df -h
+      # Cache immutable, independently verified download inputs, not extracted
+      # source trees, compiled native libraries, generated DSH, APKs or signing keys.
+      - name: Cache locked runtime downloads
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/../artifacts/runtime-node/.cache
+            ${{ github.workspace }}/../artifacts/runtime-voice/kws.tar.bz2
+            runtime/generated/audio/sherpa-onnx-1.13.8.aar
+            runtime/generated/assets/audio-models/sensevoice-int8/model.int8.onnx
+            runtime/generated/assets/audio-models/sensevoice-int8/tokens.txt
+            runtime/generated/assets/audio-models/sensevoice-int8/silero_vad.onnx
+            runtime/generated/qwen-tts/runtime.tar.gz
+            runtime/generated/qwen-tts/ggml.tar.gz
+            runtime/generated/embedding/sentencepiece.tar.gz
+            runtime/generated/embedding/onnxruntime_c_api.h
+            runtime/generated/embedding/onnxruntime_error_code.h
+            runtime/generated/embedding/onnxruntime_ep_c_api.h
+            runtime/generated/assets/embedding/e5-small/model.onnx
+            runtime/generated/assets/embedding/e5-small/sentencepiece.bpe.model
+          key: droy-downloads-v1-ubuntu24-${{ runner.os }}-${{ runner.arch }}-ndk28.2.13676358-cmake3.22.1-patchelf0.19.2-${{ hashFiles('runtime/node-runtime.lock.json', 'tools/prepare_android_node.py', 'tools/prepare_audio.py', 'app/src/main/assets/audio-models.json', 'tools/prepare_voice_models.py', 'tools/prepare_qwen_tts.py', 'tools/qwen_tts.lock.json', 'tools/prepare_embedding.py', 'tools/embedding.lock.json') }}
+      - name: Cache Gradle dependencies and verified wrapper
+        id: gradle-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: droy-gradle-v1-ubuntu24-${{ runner.os }}-${{ runner.arch }}-jdk17-${{ hashFiles('**/*.gradle', '**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/wrapper/gradle-wrapper.jar') }}
+      - name: Record cache hits
+        run: |
+          echo "Runtime download cache: ${{ steps.runtime-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Gradle dependency cache: ${{ steps.gradle-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Configure isolated development signing
+        env:
+          DEV_KEYSTORE: ${{ secrets.DROY_DEV_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p "$HOME/.android"
+          umask 077
+          if [ -n "$DEV_KEYSTORE" ]; then
+            printf '%s' "$DEV_KEYSTORE" | base64 --decode > "$HOME/.android/debug.keystore"
+            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey > /dev/null
+            echo 'Stable development key configured' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Ephemeral debug key: this APK may not update previous development builds.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Install locked DSH dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix runtime/dsh
+      - name: Development build and Gradle unit tests (host tests passed on this SHA)
+        run: bash tools/build.sh --skip-deps --skip-host-tests
+      - name: Verify development APK and collect checksums
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/36.0.0"
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          "$sdk/aapt" dump badging "$apk" | grep -F "package: name='io.droyagent.app.dev'"
+          mkdir -p dist
+          cp "$apk" dist/Droy-Dev-arm64.apk
+          "$sdk/apksigner" verify --verbose --print-certs dist/Droy-Dev-arm64.apk | tee dist/signature.txt
+          (cd dist && sha256sum Droy-Dev-arm64.apk | tee SHA256SUMS.txt)
+          git rev-parse HEAD > dist/COMMIT.txt
+          cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          cat dist/signature.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload development artifact (no release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Droy-Dev-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

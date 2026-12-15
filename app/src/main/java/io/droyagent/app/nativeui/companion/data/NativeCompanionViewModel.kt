@@ -276,7 +276,34 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
             }
         } finally { if (sendJobs[companionId] === job) sendJobs.remove(companionId); NativeMediaViewModel.submissionActivity("companion:$clientId", false); publish() }
     }
+    // Same local opt-in marker as the runtime. Keep a separate bounded file
+    // so concurrent Java and Node writes cannot interleave JSON records.
+    private enum class TracePoint { SEND, ACCEPTED, FAILED, RETRY_SEND, RETRY_TURN, REFRESH, REFRESH_FAILED, NOTICE }
+    private val traceOrigin = android.os.SystemClock.elapsedRealtime()
+    private fun trace(point: TracePoint) {
+        val snapshot = _state.value
+        val now = System.currentTimeMillis()
+        val relative = android.os.SystemClock.elapsedRealtime() - traceOrigin
+        val frozen = NativeCompanionWriteBarrier.frozen
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val logs = java.io.File(getApplication<Application>().filesDir, "dsh-home/logs")
+                if (!java.io.File(logs, "context-trace.enabled").isFile) return@runCatching
+                val file = java.io.File(logs, "context-ui.jsonl")
+                val row = JSONObject().put("event", point.name).put("time", now).put("relativeMs", relative)
+                    .put("ready", snapshot.runtime.ready).put("stopping", snapshot.stopRequested).put("frozen", frozen)
+                    .put("chatQuiet", snapshot.status.chatExecution?.quiescent)
+                    .put("globalQuiet", snapshot.status.execution?.quiescent)
+                    .put("retryEligible", snapshot.runtime.ready && !snapshot.stopRequested && !frozen && snapshot.status.canRetryChat)
+                synchronized(this@NativeCompanionViewModel) {
+                    if (file.length() < 131072) file.appendText(row.toString() + "\n")
+                }
+            }
+        }
+    }
+
     fun retryPending(messageId: String? = null) {
+        trace(TracePoint.RETRY_SEND)
         if (NativeCompanionWriteBarrier.frozen) return
         val id = _state.value.selectedCompanionId ?: return
         if (id in stops || _state.value.stopRequested) { fail("companion_stop_pending"); return }
@@ -295,6 +322,7 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun dispatch(record: NativeCompanionSubmission, consumeDraft: Boolean = false) {
+        trace(TracePoint.SEND)
         val id = record.companionId
         stops.remove(id)
         // Install the immutable owner/content in memory before another UI action can remove a local source.
@@ -317,11 +345,13 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
                 val message = api.send(id, JSONObject(materialized.payload))
                 if (message.id != record.clientId && message.clientId != record.clientId) throw NativeApiException("session_identity_conflict")
                 accepted = true
+                trace(TracePoint.ACCEPTED)
                 history(id).upsert(message)
                 retirePending(record)
                 refreshRoot(); refreshHistory(id)
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
+                trace(TracePoint.FAILED)
                 val current = pending(id)
                 if (!accepted && canMarkCompanionSubmissionUncertain(record, current, history(id).contains(record.clientId))) {
                     archiveFailed(current!!)
@@ -338,6 +368,23 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
                 if (!preferences.edit().putString(pendingKey(updated.companionId), updated.json().toString()).commit()) throw NativeApiException("storage_error")
             }
         }) { item -> api.upload(record.companionId, localMedia.bytes(item), item.mediaType, item.name) }
+
+    // User-selected document only: no background upload, no engine journal,
+    // and no provider configuration. Fetch every visible page before opening
+    // the destination so a failed read doesn't masquerade as a full export.
+    suspend fun exportHistory(id: String, companionName: String, userName: String, destination: Uri) = withContext(Dispatchers.IO) {
+        val connection = NativeRuntimeHost.connection() ?: throw NativeApiException("runtime_unavailable")
+        val transcript = companionTranscript(companionName, userName) { before ->
+            if (!connection.isCurrent()) throw NativeApiException("runtime_unavailable")
+            api.page(id, before).also {
+                if (!connection.isCurrent()) throw NativeApiException("runtime_unavailable")
+            }
+        }
+        if (!connection.isCurrent()) throw NativeApiException("runtime_unavailable")
+        val output = getApplication<Application>().contentResolver.openOutputStream(destination, "wt")
+            ?: throw NativeApiException("companion_export_failed")
+        output.bufferedWriter(Charsets.UTF_8).use { it.write(transcript) }
+    }
 
     fun loadOlder() {
         if (NativeCompanionWriteBarrier.frozen) return
@@ -405,6 +452,7 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
     }
 
     fun retryTurn() {
+        trace(TracePoint.RETRY_TURN)
         if (NativeCompanionWriteBarrier.frozen) return
         val id = _state.value.selectedCompanionId ?: return
         if (id in stops || _state.value.stopRequested) { fail("companion_stop_pending"); return }
@@ -548,7 +596,7 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
                         profile.copy(status = statuses[profile.id] ?: profile.status)
                     }
                     val models = value.getJSONArray("models").objects().map {
-                        NativeModel(it.getString("provider"), it.getString("id"), it.getString("name"), it.optString("providerName", it.getString("provider")))
+                        io.droyagent.app.nativeui.data.NativeModelJson.catalog(it.getString("provider"), it.optString("providerName", it.getString("provider")), it)
                     }
                     val stickers = value.getJSONArray("stickers").objects().map(NativeCompanionJson::sticker)
                     val stickerPacks = value.optJSONArray("stickerPacks").objects().map(NativeCompanionJson::stickerPack)
@@ -561,7 +609,8 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
                         draftsByCompanion = companions.associate { profile -> profile.id to draft(profile.id) },
                         error = if (it.error in transientErrors) null else it.error) }
                     publish()
-                } catch (error: Exception) { if (error is CancellationException) throw error; fail(code(error)) }
+                    trace(TracePoint.REFRESH)
+                } catch (error: Exception) { if (error is CancellationException) throw error; trace(TracePoint.REFRESH_FAILED); fail(code(error)) }
             } while (rootAgain && isActive)
         }
     }
@@ -656,6 +705,7 @@ class NativeCompanionViewModel(application: Application) : AndroidViewModel(appl
             stopAcknowledged = localStop == true || execution?.cancelRequested == true,
             companions = it.companions.map { profile -> statuses[profile.id]?.let { value -> profile.copy(status = value) } ?: profile },
             draftsByCompanion = drafts.toMap(), error = restoreError ?: it.error) }
+        if (status.phase == "error" || status.error != null) trace(TracePoint.NOTICE)
         restoreError = null
     }
 

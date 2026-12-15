@@ -1,5 +1,7 @@
 // Real packaged DSH, local scripted inference and a no-Root native fixture.
 import test from 'node:test';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -30,9 +32,20 @@ const toolChunks=(id,name,input={})=>{
     {type:'finish',reason:{kind:'tool-calls'}}];
 };
 const contentText=message=>(message.content??[]).filter(block=>block.type==='text').map(block=>block.text).join('\n');
+const restartPhase=process.env.DROY_TEST_RESTART_PHASE;
+if(!restartPhase)test('packaged companion reopens the persisted chat across process restarts', {timeout:180000},async t=>{
+  const home=await mkdtemp(join(tmpdir(),'droy-restart-'));
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  for(const phase of ['seed','interrupt','resume','legacy','overlap']){
+    const env={...process.env,DROY_TEST_RESTART_PHASE:phase,DROY_TEST_RESTART_HOME:phase==='overlap'?join(home,'overlap'):home};
+    delete env.NODE_TEST_CONTEXT;
+    const {stdout}=await promisify(execFile)(process.execPath,['--expose-internals',fileURLToPath(import.meta.url)],{env,timeout:42000}).catch(e=>assert.fail(phase+" "+e.stdout+" "+e.stderr));
+    assert.match(stdout,/RESTART_OK/);
+  }
+});
 test('packaged companions run isolated Planner and Replyer conversations without Root', {timeout:60000},async t=>{
-  const home=await mkdtemp(join(tmpdir(),'droy-companions-integration-'));
-  await seedLegacyCompanionDb(join(home,'droy-companions'));
+  const home=restartPhase?process.env.DROY_TEST_RESTART_HOME:await mkdtemp(join(tmpdir(),'droy-companions-integration-'));
+  if(!restartPhase||restartPhase==='seed'||restartPhase==='overlap')await seedLegacyCompanionDb(join(home,'droy-companions'));
   const reservation=createServer();await new Promise(r=>reservation.listen(0,'127.0.0.1',r));
   const port=reservation.address().port;await new Promise(r=>reservation.close(r));
   const native=createServer(async(req,res)=>{
@@ -61,7 +74,7 @@ test('packaged companions run isolated Planner and Replyer conversations without
     finally{
       hooks.deregister();native.closeAllConnections();await new Promise(r=>native.close(r));
       for(const [key,value]of Object.entries(previous)){if(value===undefined)delete process.env[key];else process.env[key]=value;}
-      await rm(home,{recursive:true,force:true});
+      if(!restartPhase)await rm(home,{recursive:true,force:true});
     }
   });
   await import(new URL('../../generated/dsh/mobile/bootstrap.mjs',import.meta.url));
@@ -78,10 +91,11 @@ test('packaged companions run isolated Planner and Replyer conversations without
   const {LlmAdapter}=await import(new URL('../../generated/dsh/node_modules/@deepseek-ai/dsh-llm/lib/index.js',import.meta.url));
   const calls=[],errors=[],scripts=new Map(),actions=[];ctx.on('agent/error',event=>errors.push(String(event.error)));
   class LocalModel extends LlmAdapter {
-    async resolveModel(provider,id){return {provider,id,name:'Local companion fixture',inputModalities:['text','image'],context:{contextWindow:65536},defaultMaxTokens:2048};}
+    async resolveModel(provider,id){return {provider,id,name:'Local companion fixture',inputModalities:['text','image'],context:{contextWindow:restartPhase==='overlap'?16384:65536},defaultMaxTokens:2048};}
     async listModels(provider){return [await this.resolveModel(provider,'kaka-model'),await this.resolveModel(provider,'maimai-model')];}
     async *stream(options){
       calls.push(options);
+      if(options.purpose==='compaction'){yield* textChunks('Fictional checkpoint.');return;}
       if(options.tools?.some(tool=>tool.name==='companion_reply')){
         assert.ok(!options.tools.some(tool=>['bash','android_tap','read','droy_load_tools'].includes(tool.name)));
         for(const name of ['web_search','web_fetch'])assert.ok(options.tools.some(tool=>tool.name===name),'Companion must expose '+name);
@@ -120,6 +134,81 @@ test('packaged companions run isolated Planner and Replyer conversations without
   Object.assign(companions.options,{debounceMs:5,typingMinMs:0,typingMaxMs:0,learningMessages:100});
   companions.options.maibot={typo:{enabled:false},random:()=>0.99};
   companions.learner.options.learningUserMessages=100;
+  if(restartPhase==='overlap'){
+    const id='kaka',agent=await companions.agent(id),notices=[];
+    await mkdir(join(home,'logs'),{recursive:true});await writeFile(join(home,'logs/context-trace.enabled'),'');
+    companions.subscribe(()=>{if(companions.status(id).error)notices.push('error');});
+    const reply=msg_id=>({name:'companion_reply',args:{msg_id,reply_reference:'FIXTURE_GREETING'}});
+    for(const mode of ['queued','steered']){
+      const first='first-'+mode,second='second-'+mode;
+      const priorErrors=agent.session.snapshotEvents().filter(e=>e.type==='turn/end'&&e.data.reason.kind==='error').length;
+      scripts.set(agent.id,[reply(first),reply(second),{name:'companion_quiet'}]);
+      let interrupted=false,failingTurn=null;
+      const stop=agent.ctx.on('agent/request',async(payload,next)=>{
+        const assembly=await next();
+        if(!interrupted&&(await companions.store.getMessage(id,first))?.status==='sent'){
+          interrupted=true;failingTurn=payload.turn;
+          companions.options.debounceMs=mode==='queued'?150:60000;
+          await companions.submit(id,{clientId:second,text:'Next synthetic question'});
+          if(mode==='steered')await companions.flush(id);
+          return {...assembly,maxTokens:14500};
+        }
+        if(payload.turn===failingTurn)return {...assembly,maxTokens:14500};
+        return assembly;
+      },{prepend:true});
+      companions.options.debounceMs=5;
+      await companions.submit(id,{clientId:first,text:'First synthetic question'});
+      await eventually(()=>interrupted,'late Planner step');
+      await eventually(()=>agent.session.snapshotEvents().filter(e=>e.type==='turn/end'&&e.data.reason.kind==='error').length>priorErrors,'real hard rejection');
+      await eventually(async()=>(await companions.store.getMessage(id,second))?.status==='sent',mode+' second input');
+      await agent.whenIdle();
+      stop();
+      assert.deepEqual(notices,[],mode);
+      assert.equal(agent.session.snapshotEvents().filter(e=>e.type==='user/message'&&e.data.source.kind==='user'&&contentText(e.data).includes(second)).length,1);
+    }
+    assert.equal((await companions.store.listMessages(id)).messages.filter(m=>m.role==='assistant').length,4);
+    console.log('RESTART_OK');
+    return;
+  }
+  if(restartPhase){
+    const id='kaka',prior=(await companions.store.getProfile(id)).chatSessionId;
+    assert.equal(Boolean(prior),restartPhase!=='seed');
+    const input='input-'+restartPhase;
+    if(restartPhase==='interrupt')companions.learner.maintain=async()=>{
+      console.log('RESTART_OK');
+      process.exit(0);
+    };
+    companions.options.debounceMs=60000;
+    await companions.submit(id,{clientId:input,text:'Synthetic restart question '+restartPhase});
+    ctx.on('agent/created',({agent})=>void scripts.set(agent.id,[
+      {name:'companion_reply',args:{msg_id:input,reply_reference:'FIXTURE_GREETING'}},{name:'companion_quiet'}]));
+    if(restartPhase==='resume'){
+      // Reproduce the previous writer once for the following process: real
+      // replacements on the proposed step before its step/start event.
+      const {retirePlannerSnapshots}=await import('../../generated/dsh/mobile/companions/planner-snapshots.mjs');
+      ctx.on('agent/created',({agent})=>{
+        agent.ctx.on('agent/pre-step',async(payload,next)=>{
+          retirePlannerSnapshots(agent.session,payload);
+          return next();
+        },{prepend:true});
+      });
+    }
+    await companions.flush(id);
+    const agent=companions.live.get(id);
+    if(restartPhase==='legacy'){
+      assert.notEqual(agent.id,prior);
+      assert.equal((await companions.store.sessionOwner(prior)).companionId,id);
+      await assert.rejects(ctx.sessionPersistence.open(prior,'read'),{name:'SessionPersistenceCorruptionError'});
+    }else if(prior)assert.equal(agent.id,prior);
+    await agent.whenIdle();
+    await eventually(async()=>!(await companions.store.getState(id)).chatNeedsReset,'settlement');
+    const rows=(await companions.store.listMessages(id)).messages;
+    assert.equal(rows.filter(m=>m.role==='assistant').length,restartPhase==='seed'?1:restartPhase==='legacy'?4:3);
+    assert.equal(rows.filter(m=>m.id===input&&m.status==='sent').length,1);
+    assert.equal(agent.session.snapshotEvents().filter(e=>e.type==='turn/start').length,restartPhase==='resume'?3:1);
+    console.log('RESTART_OK');
+    return;
+  }
   const kakaAgent=await companions.agent('kaka'),maimaiAgent=await companions.agent('maimai');
   scripts.set(kakaAgent.id,[
     {name:'companion_reply',args:{msg_id:'greeting-kaka',reply_reference:'FIXTURE_GREETING',reply_style:'正常回复'}},

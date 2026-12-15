@@ -735,3 +735,13 @@ test('role edits persist verbatim with revision and preserve private history and
   for (const patch of [{ behaviorStyleOverride: null }, { replyStyleOverride: 1 }, { behaviorStyleOverride: 'x'.repeat(16385) }])
     await assert.rejects(f.store.updateProfile('maimai', patch), code('COMPANION_INVALID_INPUT'));
 });
+
+test('per-role effort survives reopening and can be cleared without changing the route',async t=>{
+  const f=await fixture(t),route={provider:'fixture',model:'local'};
+  for(const model of [{...route,reasoningEffort:'xhigh'},route,null]){
+    await f.store.updateProfile('kaka',{model});
+    await f.reopen();
+    assert.deepEqual((await f.store.getProfile('kaka')).model,model);
+    assert.equal((await f.store.getProfile('maimai')).model,null);
+  }
+});

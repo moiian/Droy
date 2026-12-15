@@ -24,6 +24,7 @@ internal fun NativeModelExtraFields(namespace: String, json: String, onChanged: 
         ExtraChoice(value, "systemPromptUpdate", listOf("in-history"), onChanged)
         ExtraChoice(value, "toolUpdate", listOf("addition-only", "in-history"), onChanged)
     } else {
+        ExtraChoice(value, "droyVision", listOf("basalt-daily", "basalt-detail"), onChanged)
         var expanded by rememberSaveable { mutableStateOf(false) }
         var invalid by remember { mutableStateOf(emptySet<String>()) }
         TextButton(onClick = { if (invalid.isEmpty()) expanded = !expanded }) { Text(stringResource(R.string.native_settings_compatibility)) }
@@ -98,7 +99,7 @@ internal fun NativeModelExtraFields(namespace: String, json: String, onChanged: 
     var expanded by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            Text(key, Modifier.weight(1f)); Text(value.optString(key).takeUnless { it == "null" || it.isBlank() } ?: stringResource(R.string.native_settings_inherit))
+            Text(if (key == "droyVision") stringResource(R.string.native_settings_basalt) else key, Modifier.weight(1f)); Text(value.optString(key).takeUnless { it == "null" || it.isBlank() } ?: stringResource(R.string.native_settings_inherit))
         }
         DropdownMenu(expanded, { expanded = false }) {
             DropdownMenuItem(text = { Text(stringResource(R.string.native_settings_inherit)) }, onClick = { changed(JSONObject(value.toString()).put(key, JSONObject.NULL).toString()); expanded = false })

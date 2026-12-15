@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { patchVision } from "./mobile_vision_patch.mjs";
 import { cp, mkdir, readFile, writeFile, readdir, rm } from 'node:fs/promises';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -112,7 +113,7 @@ await patch('@deepseek-ai/dsh-session-title-first-prompt-llm/lib/index.js', patc
 await patch('@deepseek-ai/dsh-session-title-all-prompts-llm/lib/index.js', patchSessionTitleProvider);
 await patch('@deepseek-ai/dsh-api-session-controller/lib/index.js', patchSessionModelSelection);
 await patch('@deepseek-ai/dsh-llm/lib/index.js', patchPrivacyLlm);
-await patch('@deepseek-ai/dsh-llm-pi-ai/lib/index.js', patchPrivacyPiAi);
+await patch('@deepseek-ai/dsh-llm-pi-ai/lib/index.js', source => patchVision(patchPrivacyPiAi(source)));
 await patch('@deepseek-ai/dsh-mcp-client/lib/index.js', patchExecutionMcp);
 await patch('@deepseek-ai/dsh-fs-local/lib/index.js', patchExecutionFileMode);
 await patch('@deepseek-ai/cordis-plugin-loader/lib/index.js', patchRequiredLoader);

@@ -19,6 +19,16 @@ after(()=>imports.deregister());
 const { CompanionMemory } = await import('../companions/memory.mjs');
 const code = expected => error => error.code===expected;
 const emptyLearning = () => ({impressions:[],expressions:[],jargon:[],memories:[]});
+// The summary model receives one canonical representation of earlier
+// context. Simulate a model that actually reads its structured checkpoint;
+// legacy prose is provided only when no structured state exists.
+function priorSummaryText(input) {
+  if(!input.summaryState)return input.summary;
+  assert.equal(input.summary,'','structured checkpoint must not be duplicated as prose');
+  return Object.values(input.summaryState).flatMap(entries=>entries.map(entry=>
+    entry.text+(entry.quote?' '+entry.quote:''))).join(' | ');
+}
+
 const recallWithoutEvidence = record => {
   const {evidence,...value}=record;
   assert.deepEqual(evidence,[]);
@@ -89,7 +99,7 @@ test('incremental learning persists sourced language and skips processed message
 
 test('rolling summary starts before a recent-history page drops early context and catches up in bounded passes',async t=>{
   const f=await fixture(t,{respond:({input})=>input.suppliedMemories ? JSON.stringify(emptyLearning())
-    : [input.summary,...input.messages.map(message=>message.text)].filter(Boolean).join(' | ')});
+    : [priorSummaryText(input),...input.messages.map(message=>message.text)].filter(Boolean).join(' | ')});
   for(let index=0;index<30;index++)await f.append('history-'+index,index===0?'Fictional unfinished first promise':'Fictional topic '+index);
   let result=await f.learning.maintain('kaka');
   assert.equal(result.hasMore,true);
@@ -228,7 +238,7 @@ test('paired maintenance prompts follow the selected language and include previo
 test('context preparation continuously compacts a long prefix without dropping the middle history',async t=>{
   const f=await fixture(t,{respond:({input})=>{
     assert.equal(input.suppliedMemories,undefined);
-    return [input.summary,...input.messages.map(message=>message.text)].filter(Boolean).join(' | ');
+    return [priorSummaryText(input),...input.messages.map(message=>message.text)].filter(Boolean).join(' | ');
   }});
   for(let index=0;index<30;index++)await f.append('context-'+index,'Shared fictional context '+index);
   const context=await f.learning.contextMessages('kaka');
@@ -245,7 +255,7 @@ test('context preparation continuously compacts a long prefix without dropping t
 
 test('reset baseline excludes old chat from learning and context while the visible history remains',async t=>{
   const f=await fixture(t,{respond:({input})=>input.suppliedMemories?JSON.stringify(emptyLearning())
-    :[input.summary,...input.messages.map(message=>message.text)].filter(Boolean).join(' | ')});
+    :[priorSummaryText(input),...input.messages.map(message=>message.text)].filter(Boolean).join(' | ')});
   for(let index=0;index<12;index++)await f.append('prior-'+index,'Private fictional prior topic '+index);
   const baseline=(await f.store.listMessages('kaka')).nextAfter;
   await f.store.updateState('kaka',{memoryRevision:1,forgottenThrough:baseline,learningCursor:'seq:0',summaryCursor:'seq:0',
@@ -260,7 +270,7 @@ test('reset baseline excludes old chat from learning and context while the visib
 });
 
 test('memory-off conversation compaction is transient and reset invalidates its cached context',async t=>{
-  const f=await fixture(t,{respond:({input})=>[input.summary,...input.messages.map(message=>message.text)].filter(Boolean).join(' | ')});
+  const f=await fixture(t,{respond:({input})=>[priorSummaryText(input),...input.messages.map(message=>message.text)].filter(Boolean).join(' | ')});
   await f.store.updateProfile('kaka',{settings:{memoryEnabled:false}});
   for(let index=0;index<14;index++)await f.append('temporary-'+index,'Temporary fictional topic '+index);
   const context=await f.learning.contextMessages('kaka');
@@ -356,7 +366,7 @@ test('atomic exclusion invalidates a running summary and rebuilt context omits s
   const f=await fixture(t,{respond:async({input})=>{
     if(input.suppliedMemories)return JSON.stringify(emptyLearning());
     if(late){started();await gate;return 'Private fictional stale identity summary';}
-    return [input.summary,...input.messages.map(message=>message.text)].filter(Boolean).join(' | ');
+    return [priorSummaryText(input),...input.messages.map(message=>message.text)].filter(Boolean).join(' | ');
   }});
   await f.append('identity','I am Fictional X');
   const through=(await f.store.listMessages('kaka')).nextAfter;
@@ -796,4 +806,61 @@ test('recall bounds canonical proof in selector input and final records without 
     for(const record of stored)assert.equal((await memory.get(record.recordId)).evidence[0].text,source);
     assert.equal(f.calls.length,semanticRecall?1:0,'Bounded proof uses the existing selector call');
   });
+});
+
+test('pressure summary before count threshold preserves raw history and recent long messages',async t=>{
+  const f=await fixture(t,{options:{compactAfter:48,retainMessages:20,batchMessages:80}});
+  for(let i=0;i<8;i++)await f.append('long-'+i,'合成历史内容'.repeat(200),{role:i%2?'assistant':'user'});
+  const result=await f.learning.contextMessages('kaka',{maxContextTokens:4000});
+  assert.ok(result.state.summary);
+  assert.ok(result.messages.length<8);
+  assert.equal((await f.store.getMessage('kaka','long-0')).text,'合成历史内容'.repeat(200));
+  assert.equal(result.messages.at(-1).id,'long-7');
+});
+
+test('summary retry shrinks the actual prefix and commits only the valid source cursor',async t=>{
+  const f=await fixture(t,{options:{maxBatches:1}});
+  for(let i=0;i<8;i++)await f.append('retry-summary-'+i,'Synthetic historical source '+i+' '+ 'long fictional background '.repeat(80));
+  const calls=[];
+  f.learning.generate=async(_profile,_system,input,options)=>{
+    calls.push({messages:input.messages,attempt:options.summaryAttempt});
+    if(calls.length===1)throw Object.assign(new Error('truncated'),{code:'COMPANION_MODEL_MAX_TOKENS'});
+    return JSON.stringify({topics:[{text:'Synthetic retained context',sourceIds:[input.messages[0].id]}],background:[],progress:[],pending:[],agreements:[]});
+  };
+  await f.learning.maintain('kaka',{learn:false,maxContextTokens:4000});
+  assert.equal(calls.length,2);assert.equal(calls[1].attempt,1);
+  assert.ok(calls[1].messages.length<calls[0].messages.length);
+  const state=await f.store.getState('kaka');
+  assert.equal(state.summaryThrough,calls[1].messages.at(-1).id);
+  assert.equal((await f.store.listMessages('kaka',{after:'seq:0'})).messages.length,8);
+});
+test('repeated truncated or non-shrinking summary never advances history and has a bounded cooldown',async t=>{
+  const f=await fixture(t);
+  for(let i=0;i<6;i++)await f.append('failed-summary-'+i,'Synthetic source '+i+' '+ 'history '.repeat(80));
+  let calls=0;
+  f.learning.generate=async()=>{calls++;throw Object.assign(new Error('truncated'),{code:'COMPANION_MODEL_MAX_TOKENS'});};
+  await assert.rejects(f.learning.maintain('kaka',{learn:false}),code('COMPANION_MODEL_MAX_TOKENS'));
+  await assert.rejects(f.learning.maintain('kaka',{learn:false}),code('COMPANION_SUMMARY_RETRY_LATER'));
+  assert.equal(calls,2);assert.equal((await f.store.getState('kaka')).summaryCursor,undefined);
+  assert.equal((await f.store.listMessages('kaka',{after:'seq:0'})).messages.length,6);
+});
+
+test('soft foreground summary defers remaining batches after one validated pass while hard/background catches up',async t=>{
+  const f=await fixture(t,{options:{compactAfter:48,retainMessages:20,batchMessages:80,maxBatches:4}});
+  for(let i=0;i<10;i++)await f.append('fg-batch-'+i,'Synthetic foreground history '+i+' '+'detailed background '.repeat(90),{role:i%2?'assistant':'user'});
+  const calls=[];
+  f.learning.generate=async(_profile,_system,input,options)=>{
+    calls.push({count:input.messages.length,attempt:options.summaryAttempt});
+    if(options.summaryAttempt===0&&input.messages.length>3)throw Object.assign(new Error('truncated'),{code:'COMPANION_MODEL_MAX_TOKENS'});
+    return JSON.stringify({topics:[{text:'Compact foreground checkpoint',sourceIds:[input.messages[0].id]}],background:[],progress:[],pending:[],agreements:[]});
+  };
+  const soft=await f.learning.contextMessages('kaka',{maxContextTokens:3000,maxForegroundBatches:1});
+  assert.equal(calls.length,2,'soft foreground stops after one validated batch (attempt 0 truncated + halved attempt 1)');
+  assert.ok(soft.state.summaryThrough,'first validated prefix committed');
+  assert.ok(soft.messages.length<10&&soft.messages.length>2,'remaining older messages deferred rather than looping foreground calls');
+  const beforeHard=calls.length;
+  const hard=await f.learning.contextMessages('kaka',{maxContextTokens:3000});
+  assert.ok(calls.length>beforeHard,'uncapped hard/background path finishes remaining summary batches');
+  assert.ok(hard.messages.length<soft.messages.length);
+  assert.equal((await f.store.listMessages('kaka',{after:'seq:0'})).messages.length,10,'raw durable history stays intact');
 });

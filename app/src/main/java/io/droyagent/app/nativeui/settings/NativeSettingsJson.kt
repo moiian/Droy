@@ -124,7 +124,7 @@ internal object NativeSettingsJson {
         }
         value.extraJson?.let { extra ->
             val fields = JSONObject(extra)
-            for (key in listOf("compat", "description", "imagePixelBudget", "imageMaxBytes", "systemPromptUpdate", "toolUpdate")) {
+            for (key in listOf("droyVision", "compat", "description", "imagePixelBudget", "imageMaxBytes", "systemPromptUpdate", "toolUpdate")) {
                 if (fields.has(key)) update(key, fields.opt(key).takeUnless { it === JSONObject.NULL }, true)
             }
         }

@@ -1,6 +1,9 @@
 package io.droyagent.app.nativeui.companion.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -107,6 +110,27 @@ fun CompanionChatScreen(
     val clipboard = LocalClipboardManager.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    var exportOwner by rememberSaveable(companion.id) { mutableStateOf<String?>(null) }
+    var exportBusy by remember { mutableStateOf(false) }
+    val exportDone = stringResource(R.string.native_companion_export_done)
+    val exportFailed = stringResource(R.string.native_companion_export_failed)
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { destination ->
+        val owner = exportOwner
+        exportOwner = null
+        if (destination != null && owner != null && owner == companion.id) {
+            exportBusy = true
+            scope.launch {
+                try {
+                    model.exportHistory(owner, companion.name, state.userProfile.name, destination)
+                    snackbar.showSnackbar(exportDone)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    snackbar.showSnackbar(exportFailed)
+                } finally { exportBusy = false }
+            }
+        }
+    }
     val copied = stringResource(R.string.native_companion_copied)
     val copyFailed = stringResource(R.string.native_companion_copy_failed)
     val currentMessages by rememberUpdatedState(messages)
@@ -192,6 +216,14 @@ fun CompanionChatScreen(
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         }
                     }
+                    TextButton(onClick = {
+                        exportOwner = companion.id
+                        try { exportPicker.launch("Droy-chat.txt") }
+                        catch (_: Exception) { exportOwner = null; scope.launch { snackbar.showSnackbar(exportFailed) } }
+                    }, enabled = state.runtime.ready && !exportBusy && exportOwner == null,
+                        modifier = Modifier.testTag("native-companion-export")) {
+                        Text(stringResource(R.string.native_companion_export))
+                    }
                     DroyIconAction(R.drawable.native_companion_more_vert, stringResource(R.string.native_companion_profile),
                         { onOpenCompanionProfile(companion.id) }, Modifier.testTag("native-open-companion-profile"))
                 }
@@ -209,9 +241,13 @@ fun CompanionChatScreen(
             if (!replyNoticeDismissed && (state.status.phase == "error" || state.status.error != null)) {
                 val needsModel = companionNeedsModel(state.status.error)
                 val retry: (() -> Unit)? = if (needsModel) onConfigureModels
-                    else if (state.runtime.ready && !active && !state.stopRequested) model::retryTurn else null
+                    else if (state.runtime.ready && state.status.canRetryChat && !state.stopRequested) model::retryTurn else null
                 io.droyagent.app.nativeui.ui.DroyErrorNotice(
-                    stringResource(if (needsModel) R.string.native_companion_configure_model else R.string.native_companion_reply_failed),
+                    stringResource(when {
+                        needsModel -> R.string.native_companion_configure_model
+                        retry == null -> R.string.native_companion_retry_busy
+                        else -> R.string.native_companion_reply_failed
+                    }),
                     { replyNoticeDismissed = true }, retry, Modifier.testTag("native-companion-regenerate"),
                     actionIcon = if (needsModel) R.drawable.native_ui_model else R.drawable.native_ui_refresh,
                     actionLabel = stringResource(if (needsModel) R.string.native_companion_model else R.string.native_companion_regenerate))

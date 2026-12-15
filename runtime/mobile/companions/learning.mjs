@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { jsonEstimate } from './context-budget.mjs';
 import { dialoguePrompts } from './dialogue-prompts.mjs';
 import { renderMaiBotPrompt } from './maibot-prompts.mjs';
 import { stickerContext } from './media.mjs';
@@ -90,6 +91,30 @@ function project(message,locale='zh',stickers) {
 function activeMessages(messages, state,locale='zh',stickers) {
   const excluded = new Set(state.forgottenMessageIds ?? []);
   return messages.filter(message => !message.contextExcluded && !excluded.has(message.id) && message.status !== 'failed').map(message=>project(message,locale,stickers));
+}
+// A count threshold alone permits a few very long replies to fill a small
+// model window. Reuse the grounded rolling-summary transaction, choosing an
+// old prefix while retaining the latest two raw messages where possible.
+function summaryPrefix(page,state,options,maxContextTokens,locale,stickers,protectedIds=[]) {
+  const count=page.messages.length;
+  const protectedSet=new Set(protectedIds??[]),firstProtected=page.messages.findIndex(message=>protectedSet.has(message.id));
+  const safeLimit=firstProtected<0?count:firstProtected;
+  const byCount=Math.min(safeLimit,page.hasMore?count:count>=options.compactAfter?count-options.retainMessages:0);
+  if(!maxContextTokens)return byCount;
+  const summary={summary:state.summaryState?'':state.summary??'',summaryState:state.summaryState??null};
+  const active=messages=>activeMessages(messages,state,locale,stickers);
+  const price=messages=>jsonEstimate({...summary,messages:active(messages)});
+  let desired=byCount;
+  if(price(page.messages)>maxContextTokens) {
+    const limit=Math.min(safeLimit,page.hasMore?count:Math.max(0,count-2));
+    while(desired<limit&&price(page.messages.slice(desired))>maxContextTokens*0.75)desired++;
+  }
+  if(!desired)return 0;
+  // Bound each source batch separately. A single impossible source is not
+  // silently truncated; the caller can report the failure and preserve data.
+  while(desired>0&&price(page.messages.slice(0,desired))>maxContextTokens*1.5)desired--;
+  if(!desired)fail('COMPANION_CONTEXT_SOURCE_TOO_LARGE');
+  return desired;
 }
 function entryId(category, entry) {
   return entry.id ?? 'learned:' + category + ':' + fingerprint(learnedFields[category].map(field => entry[field])).slice(0,32);
@@ -255,7 +280,7 @@ export class CompanionLearning {
     if (!store || typeof memoryFor !== 'function' || typeof generate !== 'function' || typeof getProfile !== 'function') fail('COMPANION_LEARNING_CONFIGURATION');
     this.store=store; this.memoryFor=memoryFor; this.generate=generate; this.getLocale=getLocale;
     this.getProfile=getProfile; this.getStickers=getStickers;
-    this.options={...defaults,...options}; this.running=new Map(); this.transientContexts=new Map();
+    this.options={...defaults,...options}; this.running=new Map(); this.transientContexts=new Map(); this.summaryFailures=new Map();
     for (const key of Object.keys(defaults)) if (key!=='semanticRecall'&&(!Number.isSafeInteger(this.options[key]) || this.options[key]<1)) fail('COMPANION_LEARNING_CONFIGURATION');
     if(typeof this.options.semanticRecall!=='boolean')fail('COMPANION_LEARNING_CONFIGURATION');
     if (this.options.batchMessages>200 || this.options.memoryCandidates>100 || this.options.recallLimit>100 || this.options.memoryBytes<256 || this.options.memoryBytes>262144
@@ -268,7 +293,7 @@ export class CompanionLearning {
     operation.finally(()=>{if(this.running.get(id)===operation)this.running.delete(id);}).catch(()=>{});
     return operation;
   }
-  invalidate(id) { this.transientContexts.delete(id); }
+  invalidate(id) { this.transientContexts.delete(id); this.summaryFailures.delete(id); }
   async hasExcludedSources(id,sources,state,{memoryRefs=false}={}) {
     const forgotten=new Set(state.forgottenMessageIds ?? []),prefix='im:'+id+':';
     for(const source of sources ?? []) {
@@ -442,12 +467,46 @@ export class CompanionLearning {
     await this.guard(id,expected,signal);
     return events;
   }
-  async summarize(profile,messages,state,{locale,signal}) {
-    const raw=await this.generate(profile,dialoguePrompts[locale].summary+'\n'+learningProtocols[locale].summary,
-      {summary:state.summary || '',summaryState:state.summaryState ?? null,messages},{signal});
-    return structuredSummary(raw,messages,state.summaryState,this.options.summaryBytes,state.summary);
+  async summarize(profile,messages,state,{locale,signal,attempt=0,pressure=false}) {
+    const concise=locale==='en'
+      ? 'Produce complete JSON directly, without analysis or Markdown. Merge related points, use only necessary source IDs and quote only when indispensable. Aim for 6–12 short entries in total and roughly 900 tokens of JSON. Preserve concrete facts, corrections and open commitments; finish every array.'
+      : '直接输出完整JSON，不输出分析或Markdown。合并相关要点，每项只列必要来源，非关键不逐字引用。目标总共6–12条短项、约900 tokens的JSON；保留具体事实、纠正、未完成约定，务必闭合全部数组。';
+    const retry=attempt?(locale==='en'?'\nRetry: prioritize essential details and finish the object.':'\n重试：优先核心细节，完整结束JSON对象。'):'';
+    const input={summary:state.summaryState?'':state.summary || '',summaryState:state.summaryState ?? null,messages};
+    const raw=await this.generate(profile,dialoguePrompts[locale].summary+'\n'+learningProtocols[locale].summary+'\n'+concise+retry,
+      input,{signal,kind:'conversation-summary',summaryAttempt:attempt});
+    const result=structuredSummary(raw,messages,state.summaryState,this.options.summaryBytes,state.summary);
+    if(pressure&&(!result.summary||jsonEstimate({summary:'',summaryState:result.summaryState,messages:[]})>=jsonEstimate(input)))
+      fail('COMPANION_CONTEXT_COMPACTION_STALLED');
+    return result;
   }
-  async run(id,{signal,force=false,learn=true,compact=true}={}) {
+  // A smaller retry batch advances only its own validated cursor. No partial
+  // JSON or failed source span is ever committed. Suppress repeated identical
+  // failures briefly while retaining all durable messages.
+  async summarizePrefix(id,profile,page,after,count,state,previous,{locale,signal,maxContextTokens}) {
+    const prefix=async n=>n===page.messages.length?page:await this.store.listMessages(id,{after,limit:n});
+    let selected=await prefix(count),messages=activeMessages(selected.messages,state,locale,this.getStickers());
+    const key=fingerprint([profile.model,maxContextTokens,revision(state),after,previous.summaryState??previous.summary,messages]);
+    const cached=this.summaryFailures.get(id);
+    if(cached?.key===key&&cached.until>Date.now())fail('COMPANION_SUMMARY_RETRY_LATER');
+    const retryable=new Set(['COMPANION_MODEL_MAX_TOKENS','COMPANION_CONTEXT_WINDOW_EXCEEDED','COMPANION_INVALID_LEARNING','COMPANION_LEARNING_STATE_LIMIT','COMPANION_CONTEXT_COMPACTION_STALLED']);
+    for(let attempt=0;attempt<2;attempt++) {
+      checkSignal(signal);
+      try {
+        const summary=messages.length?await this.summarize(profile,messages,previous,{locale,signal,attempt,pressure:!!maxContextTokens})
+          :{summary:previous.summary||'',summaryState:previous.summaryState??null};
+        this.summaryFailures.delete(id);
+        return {page:selected,summary};
+      } catch(error) {
+        checkSignal(signal);
+        if(!retryable.has(error.code))throw error;
+        if(attempt===1){this.summaryFailures.set(id,{key,until:Date.now()+60000});throw error;}
+        if(selected.messages.length>1)selected=await prefix(Math.max(1,Math.floor(selected.messages.length/2)));
+        messages=activeMessages(selected.messages,state,locale,this.getStickers());
+      }
+    }
+  }
+  async run(id,{signal,force=false,learn=true,compact=true,maxContextTokens,protectedIds,maxCompactBatches}={}) {
     checkSignal(signal);
     const profile=await this.getProfile(id),initial=await this.store.getState(id),expected=revision(initial);
     const result={companionId:id,learned:false,compacted:false,processedThrough:initial.learnedThroughMessageId ?? null,factsThrough:initial.factsThroughMessageId ?? initial.learnedThroughMessageId ?? null,summaryThrough:initial.summaryThrough ?? null,hasMore:false};
@@ -565,21 +624,23 @@ export class CompanionLearning {
         languageError=error;
         await this.store.updateState(id,{languageLearningStatus:{status:'failed',code:/^(?:COMPANION|MEMORY)_[A-Z_]+$/u.test(error.code ?? '')?error.code:'COMPANION_LANGUAGE_LEARNING_FAILED'}});
       }
-      for(let batch=0;compact&&batch<this.options.maxBatches;batch++) {
+      const compactLimit=Number.isSafeInteger(maxCompactBatches)&&maxCompactBatches>0?Math.min(maxCompactBatches,this.options.maxBatches):this.options.maxBatches;
+      for(let batch=0;compact&&batch<compactLimit;batch++) {
         const state=await this.guard(id,expected,signal);
         const stale=(state.summaryRevision ?? 0)!==expected || state.summaryThrough===null;
         const after=baselineCursor(state,stale?null:state.summaryCursor);
         let page=await this.page(id,after);
-        if(page.messages.length<this.options.compactAfter&&!page.hasMore)break;
-        if(!page.hasMore)page=await this.store.listMessages(id,{after,limit:page.messages.length-this.options.retainMessages});
-        const messages=activeMessages(page.messages,state,this.getLocale(),this.getStickers()),previous=stale?{summary:'',summaryState:null}:state;
-        const summary=messages.length?await this.summarize(profile,messages,previous,{locale,signal}):{summary:previous.summary || '',summaryState:previous.summaryState ?? null};
+        const previous=stale?{...state,summary:'',summaryState:null}:state;
+        const count=summaryPrefix(page,previous,this.options,maxContextTokens,this.getLocale(),this.getStickers(),protectedIds);
+        if(!count)break;
+        const prepared=await this.summarizePrefix(id,profile,page,after,count,state,previous,{locale,signal,maxContextTokens});
+        page=prepared.page;const summary=prepared.summary;
         await this.guard(id,expected,signal);
         const last=page.messages.at(-1);
         await this.store.updateState(id,{...summary,summaryThrough:last.id,summaryCursor:page.nextAfter,summaryRevision:expected});
         result.compacted=true;result.summaryThrough=last.id;
         if(!page.hasMore)break;
-        if(batch===this.options.maxBatches-1)result.hasMore=true;
+        if(batch===compactLimit-1)result.hasMore=true;
       }
       if(languageError)throw languageError;
       return result;
@@ -588,9 +649,10 @@ export class CompanionLearning {
       throw error;
     }
   }
-  async contextMessages(id,{signal}={}) {
+  async contextMessages(id,{signal,maxContextTokens,protectedIds,maxForegroundBatches}={}) {
     checkSignal(signal);
     const profile=await this.getProfile(id),initial=await this.store.getState(id),expected=revision(initial),enabled=profile.settings.memoryEnabled;
+    let foregroundBatches=0;
     while(true) {
       const state=await this.guard(id,expected,signal,enabled);
       const stale=(state.summaryRevision ?? 0)!==expected || state.summaryThrough===null;
@@ -603,23 +665,26 @@ export class CompanionLearning {
         contextState={...state,...transient,impressions:[],expressions:[],jargon:[],events:[]};
       }
       const after=baselineCursor(state,contextState.summaryCursor),page=await this.page(id,after);
-      if(!page.hasMore&&page.messages.length<this.options.compactAfter) {
+      const count=summaryPrefix(page,contextState,this.options,maxContextTokens,this.getLocale(),this.getStickers(),protectedIds);
+      const softCapped=Number.isSafeInteger(maxForegroundBatches)&&maxForegroundBatches>0&&!page.hasMore;
+      if(!count||(softCapped&&foregroundBatches>=maxForegroundBatches)) {
         await this.guard(id,expected,signal,enabled);
         return {state:contextState,messages:activeMessages(page.messages,state,this.getLocale(),this.getStickers())};
       }
       if(enabled) {
-        const result=await this.maintain(id,{signal,learn:false});
+        const result=await this.maintain(id,{signal,learn:false,maxContextTokens,protectedIds,
+          ...(softCapped?{maxCompactBatches:maxForegroundBatches-foregroundBatches}:{})});
         if(result.discarded)fail('COMPANION_LEARNING_STALE');
         const next=await this.guard(id,expected,signal);
         if(baselineCursor(next,next.summaryCursor)===after)fail('COMPANION_CONTEXT_COMPACTION_STALLED');
       } else {
         if(!profile.model)fail('COMPANION_MODEL_REQUIRED');
-        const prefix=page.hasMore?page:await this.store.listMessages(id,{after,limit:page.messages.length-this.options.retainMessages});
-        const messages=activeMessages(prefix.messages,state,this.getLocale(),this.getStickers()),locale=this.getLocale()==='en'?'en':'zh';
-        const summary=messages.length?await this.summarize(profile,messages,contextState,{locale,signal}):{summary:contextState.summary || '',summaryState:contextState.summaryState ?? null};
+        const locale=this.getLocale()==='en'?'en':'zh';
+        const {page:prefix,summary}=await this.summarizePrefix(id,profile,page,after,count,state,contextState,{locale,signal,maxContextTokens});
         await this.guard(id,expected,signal,false);
         this.transientContexts.set(id,{revision:expected,baseline:state.forgottenThrough ?? 'seq:0',...summary,summaryCursor:prefix.nextAfter,summaryThrough:prefix.messages.at(-1).id});
       }
+      foregroundBatches++;
     }
   }
   async recall(id,messages,{signal,limit=this.options.recallLimit,query,from,to}={}) {
@@ -656,7 +721,7 @@ export class CompanionLearning {
       if(!profile.model)fail('COMPANION_MODEL_REQUIRED');
       await this.guard(id,expected,signal);
       const raw=await this.generate(profile,learningProtocols[this.getLocale()==='en'?'en':'zh'].query,
-        {query,messages:messages.filter(message=>!message.contextExcluded).slice(-6).map(message=>project(message,this.getLocale()))},{signal,learningStage:'memory_query'});
+        {query,messages:messages.filter(message=>!message.contextExcluded).slice(-6).map(message=>project(message,this.getLocale()))},{signal,kind:'memory-recall',learningStage:'memory_query'});
       await this.guard(id,expected,signal);
       plan=parseJson(raw);
       if(!plan || !Array.isArray(plan.terms) || plan.terms.length>this.options.recallTerms || !Array.isArray(plan.kinds)

@@ -37,6 +37,10 @@ const {runProfile}=await import(new URL('../../generated/dsh/node_modules/@deeps
 const {createLaunchEnvironmentSnapshot}=await import(new URL('../../generated/dsh/node_modules/@deepseek-ai/dsh-launch-environment/lib/index.js',import.meta.url));
 const { mobilePackageManager }=await import(new URL('../../generated/dsh/mobile/package-manager.mjs',import.meta.url));
 const {ctx,shutdown}=await runProfile({profile:'mobile',patchFiles:[],args:['--no-open'],packageManager:mobilePackageManager(),environment:createLaunchEnvironmentSnapshot([{source:'process',values:process.env}])});
+// DSH's fatal handler abbreviates errors. Keep monitoring through assertions
+// and shutdown, not just the asynchronous create call.
+const reportFatal=error=>console.error('PROFILE_SMOKE_FATAL_STACK',error?.stack??String(error));
+process.on('uncaughtExceptionMonitor',reportFatal);
 try {
  const tools=ctx.tools.schemas().map(x=>x.name).sort();
  for(const tool of toolDefinitions)assert.ok(tools.includes(tool.name),tool.name);
@@ -92,14 +96,16 @@ try {
   assert.ok(ctx.get('droyPluginPolicy'),'phone tools require the prohibition policy');
   assert.equal(ctx.agentPresets.serviceFor(agent,'toolResultPruner'),undefined,`${agentPreset}: head/tail pruning must never activate`);
   const compaction=ctx.agentPresets.serviceFor(agent,'compaction');
+  assert.ok(compaction,`${agentPreset}: packaged preset must provide the compactor`);
   if(compaction){
     assert.equal(compaction.constructor.name,'BasicCompactionEngine',`${agentPreset}: native DSH engine`);
     assert.equal(compaction.config.auto,true);
     assert.equal(compaction.config.thresholdRatio,0.8);
     assert.equal(compaction.config.retainRatio,0.16);
     assert.equal(compaction.config.retainTokens,undefined);
-    assert.equal(compaction.config.headroomTokens,65536);
-    assert.equal(compaction.config.maxTokens,65536);
+    // Standard uses the mobile budget; creator mode retains upstream defaults.
+    assert.equal(compaction.config.headroomTokens,agentPreset==='standard'?4096:65536);
+    assert.equal(compaction.config.maxTokens,agentPreset==='standard'?2048:65536);
     assert.equal(compaction.config.compactionRetries,1);
     assert.equal(compaction.config.maxOverflowRetries,1);
     assert.deepEqual(compaction.config.modelPolicies,[],`${agentPreset}: native defaults without Droy route policies`);
@@ -158,6 +164,32 @@ try {
     finally { restore(); }
   }
  }
+ // Check the real CompanionRuntime's injection scope against the retained
+ // Standard preset, using its own creation/decorating path.
+ const companions=ctx.get('droyCompanions'),companionId=initialCompanions[0].id;
+ await companions.store.updateProfile(companionId,{model:{provider:'fixture',model:'fixture'},settings:{memoryEnabled:false,proactiveEnabled:false}});
+ console.log('COMPANION_SMOKE_STAGE create');
+ const companionAgent=await companions.agent(companionId);
+ console.log('COMPANION_SMOKE_STAGE created');
+ assert.equal(ctx.agentPresets.composedPreset(companionAgent.ctx),'standard','low-level companion creation must actually mount Standard');
+ console.log('COMPANION_SMOKE_STAGE bound');
+ const {resolvePlannerCompactor}=await import(new URL('../../generated/dsh/mobile/companions/context-pressure.mjs',import.meta.url));
+ const companionEngine=resolvePlannerCompactor(companions.ctx,companionAgent);
+ assert.ok(companionEngine,'owned companion resolves its actual preset compactor from the production host scope');
+ // Cordis rebinds tracked services to the caller via a new proxy on each
+ // access. Compare the underlying service identity, not proxy identity.
+ // Assert on a boolean so Node's failure formatter never inspects a Context
+ // proxy (which would itself attempt undeclared property accesses).
+ const nativeEngine=ctx.agentPresets.serviceFor(companionAgent,'compaction');
+ const original=Symbol.for('cordis.original');
+ assert.ok(nativeEngine,'Standard must own the native compactor');
+ assert.equal((companionEngine[original]??companionEngine)===(nativeEngine[original]??nativeEngine),true,
+   'resolved compactor must be the actual retained Standard engine');
+ console.log('COMPANION_SMOKE_STAGE same-engine');
+ assert.equal(companionEngine.config.auto,true);
+ assert.equal(companionEngine.config.headroomTokens,4096);
+ assert.equal(companionEngine.config.maxTokens,2048);
+ console.log('PASS: packaged companion resolves native Standard compactor');
  const locale=ctx.settings.describe().find(item=>item.ns==='locale');assert.ok(locale,'locale settings must exist');
  assert.match(JSON.stringify(locale),/"preference":"zh"/);
  for(const path of ['/','/api','/droy/preferences','/droy/ready','/droy/shutdown','/droy/notify/plugin','/assets/unknown.js'])assert.equal((await fetch(`http://127.0.0.1:${port}${path}`)).status,401);
@@ -214,4 +246,8 @@ try {
  await ctx.workspaceRegistry.delete(initial[0].id);
  assert.equal(await ctx.workspaceRegistry.initializeDefault(async()=>{throw new Error('Deleted default must not recreate');}),undefined);
  console.log('PASS: standard and creator modes with Android prompt assembly, default space, plugin/automation/skill/terminal services, full client roster, HTTP guard and persisted settings');
-} finally {await shutdown.shutdown(0);nativeBridge.closeAllConnections();await new Promise(resolve=>nativeBridge.close(resolve));await rm(home,{recursive:true,force:true});}
+} catch(error) {reportFatal(error);throw error;} finally {
+ try {await shutdown.shutdown(0);nativeBridge.closeAllConnections();await new Promise(resolve=>nativeBridge.close(resolve));await rm(home,{recursive:true,force:true});}
+ catch(error){reportFatal(error);throw error;}
+ finally {process.off('uncaughtExceptionMonitor',reportFatal);}
+}
